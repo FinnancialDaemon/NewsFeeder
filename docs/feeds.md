@@ -1,0 +1,121 @@
+# newsfeeder: news crawl, store and read-only API (design note)
+
+Contract for other components (routes, fields, auth, errors, trust rules): **`docs/feeds_api.md`**.
+
+History: designed and built 2026-11-03/04 inside the trading system as its "feeds" daemon (steps 1-2 plus the example
+sources of 2026-11-04), then moved here on 2026-11-04 as a standalone project. Copies of the original summaries are in
+`docs/history/` (they mention the old layout and the Reader, which is no longer part of this project).
+
+## Scope (decision 2026-11-04)
+newsfeeder **only gets financial news**: it crawls configured sources, stores every item with times, source, link and
+tickers, and serves them over a read-only REST API. That is all.
+
+Out of scope, by decision: sentiment scores, event typing, a "Reader" model (FinBERT or any LLM), analysis of financial
+data, charts, hourly or daily reviews, prices and bars, and anything that decides or places an order. Those belong to
+other projects:
+
+- a separate **financial data feeder** (IBKR, OpenBB, SEC fundamentals, bars and quotes), a future project of its own;
+- the **agentic analyst**, which takes the data from both feeders and determines the score.
+
+```
+  news sources --> newsfeeder (news.db, REST :8701) --\
+                                                       >--> agentic analyst --> score / proposals
+  IBKR, OpenBB --> financial data feeder (future) ----/
+```
+
+## Standalone decisions (2026-11-04)
+- **No dependency on the trading system.** newsfeeder imports nothing from `trading` (a test enforces it) and calls
+  no other component. It has its own small token store (`newsfeeder-auth.db`), clock and errors.
+- **Settings live in `news.db`** (tables `settings` and `settings_history`), not in the trading system's `ledger.db`.
+  This is an exception to the trading project's "state in ledger.db" rule and the reason for it: the daemon must run
+  without the trading engine's database. They are still user state, never constants in code.
+- **Fetch helpers are copied, not shared**: symbol check, contact and User-Agent, the SEC Atom parser, retry and size
+  limits are a cut-down copy of what the trading system's price providers had (`fetch.py`). The price and quote code
+  did not come along.
+- **`news.db` layout stays compatible** with the trading system's encrypted Drive snapshot, which treats it as an
+  opaque file and checks `PRAGMA integrity_check`, the tables `items`, `item_tickers`, `facts`, `items_fts`,
+  `source_health` and a readable FTS index. `facts` is kept empty and unused for that reason only. A test checks it.
+- **Same ports and routes**: 8701 (8801 for instance `live`), the `/v1` contract unchanged (`docs/feeds_api.md`).
+  Token shape changed (`nf_...`) and tokens are made with `newsfeeder tokens create`.
+- Mechanism vs politics holds: the crawler, parser, dedupe, tagger, store and API are mechanism that works for any
+  choice; which sources run, how often, which domains are allowed, which symbols and names are watched are the
+  user's (in `news.db`). Nothing is enabled by default; shipped examples are labelled "example, not a recommendation".
+
+## Storage: `news.db` (SQLite, WAL, FTS5), own file
+Chosen over Postgres (server, portability), DuckDB/Parquet (bulk analysis, not small inserts) and a vector DB
+(semantic search is a later add-on). 10k items/day is about 3.6M rows/year, comfortable.
+
+Tables (UTC timestamps, source time zone kept):
+- `items`: `id`, `source`, `url` (UNIQUE, normalised), `title`, `body` (raw text or excerpt), `published_at`, `published_tz`, `fetched_at`, `sort_at`, `raw_hash`, `lang`, `status` (new, tagged).
+- `item_tickers`: `item_id`, `ticker`, `method` (source_meta | watchlist_match | manual; `reader` is reserved and never written here), `confidence`. One story, many tickers; "no ticker" items get a single row with ticker NULL so broad market news is kept.
+- `items_fts`: FTS5 over title and body. `source_health`: per-source last result and consecutive failures.
+- `settings`, `settings_history`: the user's choices and their change log.
+- `facts`: empty, unused (compatibility, see above).
+- Raw text is kept with `raw_hash` so any row can be audited.
+
+## Retention
+Keep 1 year in `news.db`, then archive older rows to Parquet. **Archive is not built.** Only the hook exists:
+`NewsStore.archive_before(cutoff)` raises `NotImplementedError`. The cut-off will be a user setting; no constant exists.
+
+## Snapshot and backup
+The trading system's sync snapshots `news.db` as an opaque file with the SQLite backup API while the daemon keeps
+writing (WAL), so newsfeeder needs no hook for it; its restore refuses while the daemon runs. Stop newsfeeder before a
+restore. newsfeeder has no backup of its own.
+
+## Crawl (built: `crawler.py`)
+A `Crawler` ticks once a second inside the daemon; a source runs when due (interval from the user, +0-10% jitter). Each tick re-reads sources, watchlist and company names from `news.db`, so a CLI change needs no restart. One failing request or source never stops the others; a source that fails entirely backs off (interval x 2^n, capped at 24 h); partial failures keep the normal schedule. Dedupe: normalised URL (tracking parameters, fragment, default port, trailing slash removed), then title + source + published time. Conditional GET (ETag / Last-Modified) is kept in memory only. `HttpFetcher` (`sources.py`): domain allow-list, no redirects followed (they would bypass the list), User-Agent with the contact setting, retries with backoff and Retry-After, size cap, per-host pacing (SEC at most 10 requests/s). Per-source health goes to `source_health` and `GET /v1/health`.
+
+### Sources
+Adapters (`sources.ADAPTERS`): `rss`, `company_rss` (URL template with `{symbol}`), `sec_edgar`, `yahoo_rss`, `finnhub`. Nothing is enabled until the user runs `newsfeeder sources enable NAME --interval SECONDS` (no default interval).
+- Core to adopt first: SEC EDGAR filings, Fed and Treasury press RSS, company investor-relations RSS (the user supplies the URL template).
+- Optional, off by default, shipped as examples only: Yahoo per-ticker RSS and Finnhub company news. Finnhub key: file `<home>/secrets/finnhub.key` (mode 600), read on every use, sent only in the `X-Finnhub-Token` header.
+- The shipped list `EXAMPLE_SOURCES` and `EXAMPLE_ALLOWED_DOMAINS` is labelled "example, not a recommendation".
+- Settings keys in `news.db`: `news_sources`, `news_allowed_domains`, `news_watchlist`, `news_company_names`, `contact`. The domain list is empty until the user allows hosts.
+
+## Ticker tagging (built: `tagging.py`, rule-based, no model)
+Evidence in order, each tag with `method` and `confidence`: source metadata (SEC symbol or the symbol of a per-ticker request; `source_meta`, 1.0); cashtag, `(NVDA)` or exchange-prefixed symbol (`watchlist_match`, 0.9); bare upper-case symbol (0.8, only for symbols of 3+ letters and when the title is not all caps); company name from `news_company_names` (0.7, name of 3+ characters, word boundary). Items that match nothing get one row with ticker NULL. Method `manual` is allowed by the store; no CLI sets it yet. Tagging is metadata about the article (which instrument it mentions), not analysis, so it stays in scope.
+
+## REST API v1 (built, read-only: `api.py`)
+Stdlib HTTP server on 127.0.0.1. Every route is GET; anything else is 405.
+- `GET /v1/news?since=ISO&until=ISO&window=1m|1h|1d|1w|1mo|1y&ticker=X&source=S&limit=N&before=CURSOR`: newest first. `since` and `window` are exclusive; `since` and `until` are inclusive; `limit` 1-200 in the API (the store allows 500); the cursor is `sort_at|id` (opaque to clients).
+- `GET /v1/news/search?q=...&limit=N` (FTS5; every word is quoted, so user text is never FTS syntax), `GET /v1/news/{id}`, `GET /v1/tickers/{symbol}/news`, `GET /v1/sources`, `GET /v1/health` (public).
+- Items return a closed field set (see `feeds_api.md`). Windows: 1mo = 30 days, 1y = 365 days. The cut-off uses `published_at`, falling back to `fetched_at` with `time_estimated: true`.
+- Refusals are `{code, reason, rule}`; responses carry `as_of`, `provider`, `quality`; authenticated calls are audited; failed-token attempts are throttled; a bind beyond loopback is refused without TLS.
+- Scope: only `read:untrusted` tokens are served (raw title and body).
+
+## CLI and daemon (built: `cli.py`, `daemon.py`)
+`newsfeeder [--home DIR] [--instance NAME] [--port N] COMMAND`: `run` (default), `start`, `stop`, `sources list|enable|disable`, `domains list|allow|deny`, `watch list|add|rm`, `names list|set|rm`, `contact show|set`, `crawl once`, `news`, `status`, `tokens create|list|revoke|rotate|audit`. Every setting command writes `news.db` directly (no token needed: the CLI is run by the owner of the machine); the daemon picks the change up on its next tick. `status` warns while no contact is set (SEC refuses agents without one).
+
+The daemon is one process: the API server thread plus a crawler thread sharing one `NewsStore` (lock-guarded connection). It exits 1 if `news.db` cannot be opened or the port is taken; SIGTERM/SIGINT stop it cleanly; a pidfile prevents a second daemon per instance.
+
+## MCP server and skill (built 2026-11-04: `mcp_server.py`, `skills/newsfeeder/`)
+`newsfeeder mcp` serves six read-only tools (one per REST GET route) on stdio for any agent; text fields are marked untrusted; optional extra `[mcp]`. Details: `docs/mcp.md`.
+
+## Safety properties (tested)
+No route writes anything; no module imports the trading system; a duplicate URL is stored once; one failing source does not stop the others; the window filter is exact at the boundaries; nothing is fetched until a source is enabled; the API returns only the closed field set; the token store never holds or logs a secret; `news.db` passes the trading snapshot checks.
+
+## Plan: news beyond stocks and ETFs (decision 2026-11-04)
+
+Goal: know more about bonds, funds, FX, commodities and crypto through **news only** (numbers such as yields and NAVs belong to the financial data feeder). Which feeds are enabled, which topics exist and their keywords are user state in `news.db`; shipped lists are labelled "example, not a recommendation".
+
+### Live source check (2026-11-04, real fetcher + real RSS adapter)
+Verified live and ingested without errors, every item with a time: `fed_monetary` (15), `ecb_press` (15), `sec_press` (25), `cnbc_bonds` (30; mostly equity-mover headlines, check the mix), `marketwatch_bulletins` (10), `fxstreet` (30), `oilprice` (15), `cointelegraph` (30). They are in `EXAMPLE_SOURCES` / `EXAMPLE_ALLOWED_DOMAINS` (not enabled by default). `fed_press` works (one unexplained 404 in the first run, 200 on every retry). **Not working:** `treasury_press` (timeout twice, still unverified), TreasuryDirect (406), BIS/IMF (404), Vanguard/iShares (no feed), Morningstar/DailyFX (403), Banxico/NY Fed/St. Louis Fed (HTML, no RSS), EIA (non-standard format), CoinDesk and FRED blog (301/308: the fetcher does not follow redirects by design; would need the final URL). Yahoo per-symbol feed works but is stale for thin funds. Funds and bonds have almost no direct feeds: coverage comes from macro/rates feeds plus topic tags. **Not re-verified after the move** (the move was tested with fixtures and a local daemon only).
+
+### Work items (order, none built yet)
+1. **Topic tags.** New table `item_topics(item_id, topic, method, confidence)`, not pseudo-tickers in `item_tickers` (they would leak into ticker queries). Setting `news_topics` in `news.db`: `{topic: [keywords]}`, empty by default; an example set (rates, credit, inflation, fx, commodities, crypto, funds) labelled example. Keyword match on title/body with word boundaries, method `keyword`, for items with and without tickers. API: `GET /v1/news?topic=X`, topics in the item field set; CLI `topics list|set|rm` mirroring `names`. A topic is a subject label by keyword rule, not an interpretation of the text.
+2. **`robots.txt` check in `HttpFetcher`**: per-host cache, a disallowed path is skipped and counted in `source_health`, never an error that backs the source off. Setting `news_respect_robots` (user-owned). Tests with a fake robots file.
+3. **`lang` detection** on stored items to fill the `lang` column (rule-based, no model).
+4. **Source self-test** `newsfeeder sources check NAME`: fetch once, parse, report items, items without time, newest age, so a new feed is validated before enabling.
+5. **Optional full-text step (not now).** Fundus (MIT, per-publisher parsers) only for items the user flags, and only where it has a parser; bodies go through the same cleaning and length cap. Coverage of finance publishers is thin.
+6. Retention and Parquet archive (the hook exists).
+7. Set the Finnhub key from the CLI (today the file is created by hand).
+
+### Reviewed, not adopted
+- **FinDB** (MeridianAlgo, MIT): daily scraper of 14 broad feeds with full text and TextBlob sentiment. Breaks the scope (sentiment, cloud dataset); ideas taken: quality gate for fetched bodies, validate a feed before adding (item 4); Google News RSS gives redirect stubs (do not use).
+- **Fundus** (flairNLP, MIT): see items 2 and 5.
+- FinBERT and any Reader: out of scope for this project (the analyst's business).
+
+## Not done / not verified
+- No real network was exercised after the move; sources were verified live on 2026-11-04 before it (see above).
+- The Fed and Treasury RSS URLs, the Yahoo URL and the Finnhub response shape are tested against fixtures only, apart from the live check above.
+- Minting a token and reading the API from another process was exercised locally (`newsfeeder start`, `tokens create`, `curl`), not from a real consumer.

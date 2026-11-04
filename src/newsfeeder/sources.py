@@ -1,0 +1,297 @@
+"""News source adapters: turn one configured source into HTTP requests and its responses into `RawItem`s.
+
+Mechanism only. Which sources are enabled, their intervals and the watchlist are user politics held in `news.db` (settings);
+nothing here is enabled by default. `EXAMPLE_SOURCES` is a shipped list, example, not a recommendation, adopted
+only when the user enables an entry.
+
+Outside text (titles, bodies) is data: parsers extract fields, strip markup and cap lengths; nothing is executed or
+treated as an instruction. Adapters do no network I/O: they build `Request`s and parse text. `HttpFetcher` does the I/O
+(User-Agent with the user's contact, domain allow-list, retries with backoff, size cap, conditional GET).
+"""
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from html import unescape
+from urllib.parse import urlsplit
+
+import httpx
+
+from newsfeeder.errors import FeedError
+from newsfeeder.fetch import (EDGAR, MAX_BYTES, NO_FILINGS, RETRIES, RETRY_STATUS, _iso, check_symbol, parse_edgar_atom,
+                              user_agent)
+
+MAX_TITLE = 500
+MAX_BODY = 5000
+_TAG_RE = re.compile(r"<[^>]*>")
+_WS_RE = re.compile(r"\s+")
+
+
+@dataclass(frozen=True)
+class Request:
+    url: str
+    params: dict = field(default_factory=dict)
+    headers: dict = field(default_factory=dict)
+    symbol: str | None = None     # set when the request is for one watchlist symbol
+
+
+@dataclass
+class RawItem:
+    source: str
+    url: str
+    title: str
+    body: str
+    published_at: datetime | None
+    published_tz: str | None
+    tickers: list[str] = field(default_factory=list)   # source metadata tickers (method source_meta)
+    lang: str | None = None
+
+
+@dataclass
+class Response:
+    status: int
+    text: str = ""
+    headers: dict = field(default_factory=dict)
+
+
+def clean_text(text, limit: int) -> str:
+    """Markup removed, entities decoded, whitespace collapsed, length capped."""
+    t = _WS_RE.sub(" ", unescape(_TAG_RE.sub(" ", str(text or "")))).strip()
+    return t[:limit]
+
+
+def _dt(text) -> datetime | None:
+    try:
+        return datetime.fromisoformat(_iso(str(text)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _http_url(url) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def _text(el, tag: str) -> str:
+    """All text under a child element, including text inside unescaped inline markup."""
+    child = el.find(tag)
+    return "".join(child.itertext()) if child is not None else ""
+
+
+def parse_rss_items(text: str, source: str, symbol: str | None = None) -> list[RawItem]:
+    """RSS 2.0 -> items. An item without a parsable time is kept with published_at None (the store flags it)."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        raise FeedError(f"{source}: unreadable feed") from e
+    out = []
+    for it in root.iterfind("./channel/item"):
+        link = (it.findtext("link") or "").strip()
+        title = clean_text(_text(it, "title"), MAX_TITLE)
+        if not title or not _http_url(link):
+            continue
+        when = _dt(it.findtext("pubDate"))
+        out.append(RawItem(source, link, title, clean_text(_text(it, "description"), MAX_BODY), when,
+                           "UTC" if when else None, [symbol] if symbol else []))
+    return out
+
+
+class Adapter:
+    """Base: `requests(params, symbols)` -> list[Request]; `parse(request, text, source)` -> list[RawItem]."""
+    per_symbol = False
+
+    def requests(self, params: dict, symbols: list[str]) -> list[Request]:
+        raise NotImplementedError
+
+    def parse(self, request: Request, text: str, source: str) -> list[RawItem]:
+        raise NotImplementedError
+
+
+class RssAdapter(Adapter):
+    """params: url (required). One feed, no ticker metadata (tagging by the watchlist match happens later)."""
+
+    def requests(self, params, symbols):
+        url = params.get("url")
+        if not _http_url(url):
+            raise FeedError("rss source needs an http(s) url")
+        return [Request(url)]
+
+    def parse(self, request, text, source):
+        return parse_rss_items(text, source)
+
+
+class CompanyRssAdapter(Adapter):
+    """params: url_template with {symbol} (e.g. a company investor-relations feed). One request per watchlist symbol."""
+    per_symbol = True
+
+    def requests(self, params, symbols):
+        tpl = params.get("url_template", "")
+        if "{symbol}" not in tpl:
+            raise FeedError("company rss source needs a url_template with {symbol}")
+        return [Request(tpl.replace("{symbol}", check_symbol(s)), symbol=check_symbol(s)) for s in symbols]
+
+    def parse(self, request, text, source):
+        return parse_rss_items(text, source, request.symbol)
+
+
+class YahooRssAdapter(CompanyRssAdapter):
+    """Optional Yahoo Finance per-ticker headline feed. Terms of use are the user's to check."""
+
+    def requests(self, params, symbols):
+        base = params.get("url", "https://feeds.finance.yahoo.com/rss/2.0/headline")
+        return [Request(base, {"s": check_symbol(s), "region": "US", "lang": "en-US"}, symbol=check_symbol(s)) for s in symbols]
+
+
+class SecEdgarAdapter(Adapter):
+    """SEC filings Atom feed per watchlist symbol. Funds have no filings feed and are not requested."""
+    per_symbol = True
+
+    def requests(self, params, symbols):
+        return [Request(EDGAR, {"action": "getcompany", "CIK": check_symbol(s), "type": params.get("type", ""),
+                                "count": str(params.get("count", 15)), "output": "atom"}, symbol=check_symbol(s))
+                for s in symbols if check_symbol(s) not in NO_FILINGS]
+
+    def parse(self, request, text, source):
+        try:
+            rows = parse_edgar_atom(text, limit=100)
+        except ET.ParseError as e:
+            raise FeedError(f"{source}: {request.symbol}: no filings feed") from e
+        return [RawItem(source, r["url"], clean_text(f"{request.symbol} {r['title']}", MAX_TITLE), "", _dt(r["published_at"]),
+                        "UTC", [request.symbol]) for r in rows]
+
+
+class FinnhubAdapter(Adapter):
+    """Finnhub company news (needs an API key, kept outside the repo). params: api_key (str or callable), days (lookback).
+
+    The key goes in a header, never in the URL, so it cannot leak into logs or error text.
+    """
+    per_symbol = True
+    BASE = "https://finnhub.io/api/v1/company-news"
+
+    def __init__(self, now=None):
+        self._now = now or (lambda: datetime.now(timezone.utc))
+
+    def requests(self, params, symbols):
+        key = params.get("api_key")
+        key = key() if callable(key) else key
+        if not key:
+            raise FeedError("finnhub needs an API key")
+        now = self._now()
+        start = datetime.fromtimestamp(now.timestamp() - 86400 * int(params.get("days", 2)), timezone.utc)
+        return [Request(self.BASE, {"symbol": check_symbol(s), "from": start.date().isoformat(), "to": now.date().isoformat()},
+                        {"X-Finnhub-Token": key}, symbol=check_symbol(s)) for s in symbols]
+
+    def parse(self, request, text, source):
+        try:
+            rows = json.loads(text)
+        except ValueError as e:
+            raise FeedError(f"{source}: unreadable response") from e
+        if not isinstance(rows, list):
+            raise FeedError(f"{source}: unexpected response")
+        out = []
+        for r in rows:
+            if not isinstance(r, dict) or not _http_url(r.get("url")):
+                continue
+            title = clean_text(r.get("headline"), MAX_TITLE)
+            if not title:
+                continue
+            ts = r.get("datetime")
+            try:
+                when = datetime.fromtimestamp(int(ts), timezone.utc) if ts else None
+            except (TypeError, ValueError, OverflowError, OSError):
+                when = None
+            out.append(RawItem(source, r["url"], title, clean_text(r.get("summary"), MAX_BODY), when,
+                               "UTC" if when else None, [request.symbol]))
+        return out
+
+
+ADAPTERS = {"rss": RssAdapter, "company_rss": CompanyRssAdapter, "yahoo_rss": YahooRssAdapter,
+            "sec_edgar": SecEdgarAdapter, "finnhub": FinnhubAdapter}
+
+# Example, not a recommendation. None is enabled until the user adopts it (`newsfeeder sources enable`).
+EXAMPLE_SOURCES = [
+    {"name": "sec_edgar", "adapter": "sec_edgar", "params": {}, "interval_s": 3600},
+    {"name": "fed_press", "adapter": "rss", "params": {"url": "https://www.federalreserve.gov/feeds/press_all.xml"}, "interval_s": 1800},
+    {"name": "treasury_press", "adapter": "rss", "params": {"url": "https://home.treasury.gov/news/press-releases/rss"}, "interval_s": 1800},
+    {"name": "company_ir", "adapter": "company_rss", "params": {"url_template": ""}, "interval_s": 3600},   # user supplies the template
+    {"name": "fed_monetary", "adapter": "rss", "params": {"url": "https://www.federalreserve.gov/feeds/press_monetary.xml"}, "interval_s": 1800},
+    {"name": "ecb_press", "adapter": "rss", "params": {"url": "https://www.ecb.europa.eu/rss/press.html"}, "interval_s": 3600},
+    {"name": "sec_press", "adapter": "rss", "params": {"url": "https://www.sec.gov/news/pressreleases.rss"}, "interval_s": 3600},
+    {"name": "cnbc_bonds", "adapter": "rss", "params": {"url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"}, "interval_s": 900},
+    {"name": "marketwatch_bulletins", "adapter": "rss", "params": {"url": "https://feeds.content.dowjones.io/public/rss/mw_bulletins"}, "interval_s": 900},
+    {"name": "fxstreet", "adapter": "rss", "params": {"url": "https://www.fxstreet.com/rss/news"}, "interval_s": 900},
+    {"name": "oilprice", "adapter": "rss", "params": {"url": "https://oilprice.com/rss/main"}, "interval_s": 1800},
+    {"name": "cointelegraph", "adapter": "rss", "params": {"url": "https://cointelegraph.com/rss"}, "interval_s": 900},
+    {"name": "yahoo_rss", "adapter": "yahoo_rss", "params": {}, "interval_s": 900},
+    {"name": "finnhub", "adapter": "finnhub", "params": {"days": 2}, "interval_s": 900},
+]
+EXAMPLE_ALLOWED_DOMAINS = ["www.sec.gov", "www.federalreserve.gov", "home.treasury.gov", "feeds.finance.yahoo.com", "finnhub.io",
+                           "www.ecb.europa.eu", "search.cnbc.com", "feeds.content.dowjones.io", "www.fxstreet.com", "oilprice.com",
+                           "cointelegraph.com"]
+
+
+def make_adapter(name: str, **kw) -> Adapter:
+    try:
+        cls = ADAPTERS[name]
+    except KeyError:
+        raise FeedError(f"unknown adapter {name!r}") from None
+    return cls(**kw) if name == "finnhub" else cls()
+
+
+class HttpFetcher:
+    """GET with a domain allow-list, User-Agent, retries with backoff, size cap and conditional GET (ETag/Last-Modified).
+
+    `fetch` returns a Response; 304 is returned as is. Failures raise FeedError. Injectable client and sleep for tests.
+    """
+
+    def __init__(self, allowed_domains, *, client: httpx.Client | None = None, contact: str | None = None, sleep=time.sleep,
+                 min_interval: float = 0.0, host_intervals: dict | None = None):
+        self.allowed = frozenset(d.lower() for d in allowed_domains)
+        self.client = client or httpx.Client(timeout=20, follow_redirects=False, headers={"User-Agent": user_agent(contact)})
+        self._sleep = sleep
+        self._min_interval = min_interval
+        self._host_intervals = {h.lower(): float(v) for h, v in (host_intervals or {}).items()}   # per-host floor
+        self._last: dict[str, float] = {}
+
+    def check_domain(self, url: str) -> None:
+        host = (urlsplit(url).hostname or "").lower()
+        if host not in self.allowed:
+            raise FeedError(f"domain not allowed: {host or url}")
+
+    def fetch(self, req: Request, validators: dict | None = None) -> Response:
+        self.check_domain(req.url)
+        headers = dict(req.headers)
+        for k, h in (("etag", "If-None-Match"), ("last_modified", "If-Modified-Since")):
+            if validators and validators.get(k):
+                headers[h] = validators[k]
+        host = urlsplit(req.url).hostname
+        for attempt in range(RETRIES + 1):
+            wait = self._host_intervals.get((host or "").lower(), self._min_interval) - (time.monotonic() - self._last.get(host, -1e9))
+            if wait > 0:
+                self._sleep(wait)
+            self._last[host] = time.monotonic()
+            try:
+                r = self.client.get(req.url, params=req.params or None, headers=headers)
+            except httpx.TimeoutException as e:
+                if attempt < RETRIES:
+                    self._sleep(2.0 ** attempt)
+                    continue
+                raise FeedError(f"{req.url}: {type(e).__name__}") from e
+            except httpx.HTTPError as e:
+                raise FeedError(f"{req.url}: {type(e).__name__}") from e
+            if r.status_code in RETRY_STATUS and attempt < RETRIES:
+                try:
+                    delay = float(r.headers.get("Retry-After", ""))
+                except ValueError:
+                    delay = 2.0 ** attempt
+                self._sleep(min(delay, 30.0))
+                continue
+            if r.status_code == 304:
+                return Response(304, "", dict(r.headers))
+            if r.status_code >= 300:    # redirects are not followed: the allow-list would be bypassed
+                raise FeedError(f"{req.url}: HTTP {r.status_code}")
+            if len(r.content) > MAX_BYTES:
+                raise FeedError(f"{req.url}: response too large")
+            return Response(r.status_code, r.text, dict(r.headers))
+        raise FeedError(f"{req.url}: gave up")

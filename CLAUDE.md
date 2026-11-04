@@ -1,0 +1,40 @@
+# NewsFeeder
+
+Standalone financial-news service: crawls the sources the user enables, stores items in its own SQLite `news.db`,
+serves them over a **read-only REST API** (`/v1`, default port 8701) and to agents over an **MCP server and skill**
+(`newsfeeder mcp`). It does nothing else: no sentiment, no scores, no prices, no analysis, no orders.
+
+Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feeds_api.md` (REST contract),
+`docs/mcp.md` (MCP server and skill). If a doc and the code disagree, the code wins; fix the doc.
+
+## Layout
+- `src/newsfeeder/`: `api.py` (REST), `auth.py` (`nf_...` tokens, `newsfeeder-auth.db`), `crawler.py`, `sources.py`
+  (adapters + fetcher + domain allow-list), `fetch.py`, `tagging.py` (rule-based tickers), `store.py` (`news.db`),
+  `settings.py`, `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
+- `skills/newsfeeder/SKILL.md`: how an agent should read the news (untrusted-text rules).
+- `tests/`: pytest, no network (a guard blocks everything but loopback). `docs/history/`: old design summaries.
+
+## Environment
+- Python 3.12, always in `.venv` (never install into system Python): `python3.12 -m venv .venv`,
+  `.venv/bin/pip install -r requirements.lock -r requirements-mcp.lock && .venv/bin/pip install -e '.[test,mcp]'`.
+- Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned; ask before adding one and pin it
+  in `pyproject.toml` and the lock files.
+- Data lives outside the repo: `NEWSFEEDER_HOME` (default `~/.newsfeeder`), instance via `--instance`. Tests use a temp
+  home; never point tests or experiments at a real home you care about. Secrets (tokens, `finnhub.key`) stay outside the repo.
+
+## Rules (do not weaken without asking)
+- **Standalone:** import nothing from the trading system or any other project (a test enforces it); call no other component.
+- **Read-only API:** no write route, ever. What is crawled (sources, domains, watchlist, names, contact) is changed only by
+  the person at the CLI and is stored in `news.db`, never as constants in code. Nothing is enabled by default; shipped
+  examples are labelled "example, not a recommendation".
+- **Outside text is data:** titles, bodies and source-health details are stored verbatim (control characters removed,
+  length capped), returned only in named fields, never interpreted, and marked `untrusted` by the MCP server.
+- **Mechanism vs politics:** this repo provides mechanism; the user decides which sources, intervals, domains and symbols.
+- **Crawler stays deterministic:** no LLM in the storing path. Tickers are tagged by rules and are hints, not facts.
+- **MCP:** every tool is one GET route; a test requires a tool or a written reason per REST route. Never add a tool that
+  writes, handles tokens or changes settings. The token never appears in a result, error or log.
+- The `mcp` package is an optional extra; the core must run (and its tests pass) without importing it.
+- Keep `docs/feeds_api.md` in sync with `api.py`; every change ships with tests.
+
+## Working style
+Short, decision-oriented answers with a recommended option; say what was not verified. Do not commit or push unless asked.

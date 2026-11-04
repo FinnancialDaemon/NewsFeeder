@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "newsfeeder"
+version = "0.1.0"
+description = "Standalone financial-news feeder: crawl, store and serve news over a read-only REST API."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = ["httpx==0.28.1"]
+
+[project.optional-dependencies]
+mcp = ["mcp==2.3.0"]
+test = ["pytest==9.1.1", "respx==0.23.1"]
+
+[project.scripts]
+newsfeeder = "newsfeeder.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["unit: fast tests, no network"]

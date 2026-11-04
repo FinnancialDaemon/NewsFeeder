@@ -1,0 +1,282 @@
+"""News store: `news.db` (SQLite, WAL, FTS5), the feeder's own file (docs/feeds.md).
+
+Holds every crawled item with times, source, link and tickers. All times are UTC, stored as fixed-width ISO strings
+so text order is time order. Outside text (title, body) is data: it is stored and returned verbatim and never
+interpreted here. Window cut-offs use `published_at`, falling back to `fetched_at` when the source gave no time;
+such items carry `time_estimated: true`. `since` and `until` are both inclusive. Retention/archival is not in step 1:
+`archive_before` is only the hook.
+"""
+import hashlib
+import json
+import re
+import sqlite3
+import threading
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from newsfeeder.clock import Clock, SystemClock
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+    published_at TEXT, published_tz TEXT, fetched_at TEXT NOT NULL,
+    sort_at TEXT NOT NULL,                       -- COALESCE(published_at, fetched_at), the window/cursor key
+    raw_hash TEXT NOT NULL, lang TEXT, status TEXT NOT NULL DEFAULT 'new'
+);
+CREATE TABLE IF NOT EXISTS item_tickers (
+    item_id INTEGER NOT NULL REFERENCES items(id), ticker TEXT, method TEXT NOT NULL, confidence REAL NOT NULL,
+    UNIQUE (item_id, ticker, method)
+);
+-- Kept empty and unused: the trading system's snapshot check requires this table of the original layout. Scoring and
+-- extraction of facts belong to the analyst, not to this feeder.
+CREATE TABLE IF NOT EXISTS facts (
+    item_id INTEGER NOT NULL REFERENCES items(id), event_type TEXT, sentiment REAL, summary TEXT,
+    model TEXT, created_at TEXT, reader_version TEXT
+);
+-- The user's choices (sources, intervals, domain allow-list, company names, SEC contact) live in news.db, so the
+-- feeder runs without any other database; every change is a history row.
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
+    key TEXT NOT NULL, old_value TEXT, new_value TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(title, body);
+CREATE TABLE IF NOT EXISTS source_health (
+    source TEXT PRIMARY KEY, ok INTEGER NOT NULL, detail TEXT, at TEXT NOT NULL,
+    last_ok_at TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS items_published ON items (published_at);
+CREATE INDEX IF NOT EXISTS items_sort ON items (sort_at, id);
+CREATE INDEX IF NOT EXISTS items_source_time ON items (source, published_at);
+CREATE INDEX IF NOT EXISTS items_title_source ON items (title, source, published_at);
+CREATE INDEX IF NOT EXISTS item_tickers_ticker ON item_tickers (ticker, item_id);
+"""
+METHODS = ("source_meta", "watchlist_match", "reader", "manual")
+WINDOWS = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "1d": timedelta(days=1),
+           "1w": timedelta(weeks=1), "1mo": timedelta(days=30), "1y": timedelta(days=365)}
+_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_TRACKING = re.compile(r"^(utm_.*|fbclid|gclid|mc_cid|mc_eid|ref|ref_src|cmpid|ncid)$", re.IGNORECASE)
+_DEFAULT_PORT = {"http": 80, "https": 443}
+TITLE_MAX = 500
+BODY_MAX = 20000
+
+
+def fmt_time(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        raise ValueError("naive datetime: times must be timezone-aware")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def parse_time(text: str) -> datetime:
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+
+
+def _input_time(value) -> str:
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return fmt_time(value)
+
+
+def normalise_url(url: str) -> str:
+    """Canonical form for dedupe: lower-case scheme and host, no fragment, no default port, tracking parameters
+    removed, query sorted, trailing slash dropped (except the root)."""
+    parts = urlsplit((url or "").strip())
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if parts.port and parts.port != _DEFAULT_PORT.get(scheme):
+        host = f"{host}:{parts.port}"
+    path = parts.path or "/"
+    if len(path) > 1:
+        path = path.rstrip("/") or "/"
+    query = urlencode(sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not _TRACKING.match(k)))
+    return urlunsplit((scheme, host, path, query, ""))
+
+
+def _clean(text, limit):
+    return _CTRL.sub(" ", text or "")[:limit]
+
+
+def _fts_query(q: str) -> str:
+    """Each word as a quoted FTS5 term, so user text can never be FTS syntax."""
+    words = re.findall(r"\w+", q or "")
+    return " ".join(f'"{w}"' for w in words)
+
+
+class NewsStore:
+    def __init__(self, path, clock: Clock | None = None):
+        self.clock = clock or SystemClock()
+        self._lock = threading.RLock()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self.db.close()
+
+    normalise_url = staticmethod(normalise_url)
+
+    # writes -------------------------------------------------------------------------------------------------
+    def add_item(self, *, source, url, title, body, published_at, published_tz, fetched_at, lang=None) -> tuple[int, bool]:
+        """Store one item; (id, created). A repeat of a normalised URL, or of title+source+published time, returns
+        the existing id with created False."""
+        nurl = normalise_url(url)
+        title, body = _clean(title, TITLE_MAX).strip(), _clean(body, BODY_MAX)
+        pub = _input_time(published_at) if published_at is not None else None
+        fetched = _input_time(fetched_at)
+        with self._lock:
+            row = self.db.execute("SELECT id FROM items WHERE url=?", (nurl,)).fetchone()
+            if row is None:
+                row = self.db.execute(
+                    "SELECT id FROM items WHERE title=? AND source=? AND published_at IS ?", (title, source, pub)).fetchone()
+            if row is not None:
+                return row["id"], False
+            raw_hash = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()
+            cur = self.db.execute(
+                "INSERT INTO items (source, url, title, body, published_at, published_tz, fetched_at, sort_at, raw_hash, lang)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (source, nurl, title, body, pub, published_tz, fetched, pub or fetched, raw_hash, lang))
+            item_id = cur.lastrowid
+            self.db.execute("INSERT INTO items_fts (rowid, title, body) VALUES (?,?,?)", (item_id, title, body))
+            self.db.commit()
+            return item_id, True
+
+    def add_tickers(self, item_id: int, tags) -> None:
+        """tags: [(ticker or None, method, confidence)]. A repeat of the same (ticker, method) is ignored."""
+        rows = []
+        for ticker, method, confidence in tags:
+            if method not in METHODS:
+                raise ValueError(f"unknown tag method {method!r}")
+            rows.append((item_id, ticker.upper() if ticker else None, method, float(confidence)))
+        with self._lock:
+            for r in rows:
+                exists = self.db.execute("SELECT 1 FROM item_tickers WHERE item_id=? AND ticker IS ? AND method=?",
+                                         r[:3]).fetchone()
+                if not exists:
+                    self.db.execute("INSERT INTO item_tickers (item_id, ticker, method, confidence) VALUES (?,?,?,?)", r)
+            self.db.execute("UPDATE items SET status='tagged' WHERE id=? AND status='new'", (item_id,))
+            self.db.commit()
+
+    def archive_before(self, cutoff: datetime):
+        """Retention hook (user politics, not built in step 1): archive to Parquet then delete older items."""
+        raise NotImplementedError("archival is a later step")
+
+    # reads --------------------------------------------------------------------------------------------------
+    def _tickers(self, item_id):
+        rows = self.db.execute("SELECT ticker, method, confidence FROM item_tickers WHERE item_id=? "
+                               "ORDER BY confidence DESC, ticker", (item_id,)).fetchall()
+        return [{"ticker": r["ticker"], "method": r["method"], "confidence": r["confidence"]} for r in rows]
+
+    def _item(self, r) -> dict:
+        return {"id": r["id"], "source": r["source"], "url": r["url"], "title": r["title"], "body": r["body"],
+                "published_at": r["published_at"], "published_tz": r["published_tz"], "fetched_at": r["fetched_at"],
+                "lang": r["lang"], "status": r["status"], "time_estimated": r["published_at"] is None,
+                "tickers": self._tickers(r["id"])}
+
+    def get(self, item_id: int) -> dict | None:
+        with self._lock:
+            r = self.db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+            return self._item(r) if r else None
+
+    def query(self, *, since=None, until=None, window=None, ticker=None, source=None, limit=50, before=None) -> dict:
+        if window is not None and since is not None:
+            raise ValueError("since and window are exclusive")
+        if window is not None:
+            if window not in WINDOWS:
+                raise ValueError(f"unknown window {window!r}; use one of {', '.join(WINDOWS)}")
+            since = self.clock.now() - WINDOWS[window]
+        limit = max(1, min(int(limit), 500))
+        where, args = [], []
+        if since is not None:
+            where.append("i.sort_at >= ?"); args.append(_input_time(since))
+        if until is not None:
+            where.append("i.sort_at <= ?"); args.append(_input_time(until))
+        if source:
+            where.append("i.source = ?"); args.append(source)
+        if ticker:
+            where.append("i.id IN (SELECT item_id FROM item_tickers WHERE ticker = ?)"); args.append(ticker.upper())
+        if before:
+            ts, _, bid = str(before).rpartition("|")
+            if not ts or not bid.isdigit():
+                raise ValueError("bad cursor")
+            where.append("(i.sort_at < ? OR (i.sort_at = ? AND i.id < ?))"); args += [ts, ts, int(bid)]
+        sql = "SELECT i.* FROM items i" + (" WHERE " + " AND ".join(where) if where else "") + \
+              " ORDER BY i.sort_at DESC, i.id DESC LIMIT ?"
+        with self._lock:
+            rows = self.db.execute(sql, args + [limit + 1]).fetchall()
+            page = rows[:limit]
+            items = [self._item(r) for r in page]
+        nxt = f"{page[-1]['sort_at']}|{page[-1]['id']}" if len(rows) > limit else None
+        return {"items": items, "next_cursor": nxt}
+
+    def search(self, q: str, limit: int = 50) -> list[dict]:
+        match = _fts_query(q)
+        if not match:
+            return []
+        limit = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT i.* FROM items_fts f JOIN items i ON i.id = f.rowid WHERE items_fts MATCH ? "
+                "ORDER BY i.sort_at DESC, i.id DESC LIMIT ?", (match, limit)).fetchall()
+            return [self._item(r) for r in rows]
+
+    def ticker_news(self, symbol: str, **kwargs) -> dict:
+        return self.query(ticker=symbol, **kwargs)
+
+    def source_counts(self) -> dict:
+        with self._lock:
+            return {r["source"]: r["n"] for r in self.db.execute(
+                "SELECT source, COUNT(*) AS n FROM items GROUP BY source ORDER BY source")}
+
+    # settings (the user's choices) --------------------------------------------------------------------------
+    def get_setting(self, key: str, default=None):
+        with self._lock:
+            r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(r["value"]) if r else default
+
+    def set_setting(self, key: str, value, *, actor: str, reason: str) -> bool:
+        """Store a setting (JSON); returns False and writes nothing when it equals the stored value. Every change is a
+        history row."""
+        if not actor or not reason:
+            raise ValueError("a setting change needs an actor and a reason")
+        new = json.dumps(value, sort_keys=True)
+        stamp = fmt_time(self.clock.now())
+        with self._lock:
+            r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if r is not None and r["value"] == new:
+                return False
+            self.db.execute("INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                            (key, new, stamp))
+            self.db.execute("INSERT INTO settings_history (at, actor, reason, key, old_value, new_value) VALUES (?,?,?,?,?,?)",
+                            (stamp, actor, reason, key, r["value"] if r else None, new))
+            self.db.commit()
+            return True
+
+    # source health ------------------------------------------------------------------------------------------
+    def record_source_health(self, source: str, ok: bool, detail: str, at: datetime) -> None:
+        stamp = _input_time(at)
+        detail = _clean(detail, 300)
+        with self._lock:
+            prev = self.db.execute("SELECT consecutive_failures, last_ok_at FROM source_health WHERE source=?",
+                                   (source,)).fetchone()
+            fails = 0 if ok else (prev["consecutive_failures"] + 1 if prev else 1)
+            last_ok = stamp if ok else (prev["last_ok_at"] if prev else None)
+            self.db.execute(
+                "INSERT INTO source_health (source, ok, detail, at, last_ok_at, consecutive_failures) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(source) DO UPDATE SET ok=excluded.ok, detail=excluded.detail, at=excluded.at, "
+                "last_ok_at=excluded.last_ok_at, consecutive_failures=excluded.consecutive_failures",
+                (source, 1 if ok else 0, detail, stamp, last_ok, fails))
+            self.db.commit()
+
+    def source_health(self) -> list[dict]:
+        with self._lock:
+            return [{"source": r["source"], "ok": bool(r["ok"]), "detail": r["detail"], "at": r["at"],
+                     "last_ok_at": r["last_ok_at"], "consecutive_failures": r["consecutive_failures"]}
+                    for r in self.db.execute("SELECT * FROM source_health ORDER BY source")]

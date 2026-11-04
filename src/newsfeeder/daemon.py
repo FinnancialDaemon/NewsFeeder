@@ -1,0 +1,168 @@
+"""The newsfeeder daemon: `python -m newsfeeder [--instance NAME] [--home DIR] [--port N] [run]`.
+
+Opens `news.db`, serves the read-only news API on 127.0.0.1 and runs the crawler in a thread. Every tick the crawler
+re-reads the user's choices from `news.db` (enabled sources and intervals, domain allow-list, watchlist and company
+names, SEC contact), so a CLI change takes effect without a restart. Nothing is crawled until the user enables a
+source. The Finnhub key is read from `<home>/secrets/finnhub.key` (mode 600) by a callable and travels only in a
+request header. SIGTERM/SIGINT stop the server and the crawler cleanly.
+"""
+import os
+import signal
+import threading
+
+from newsfeeder import settings, sources as news_sources
+from newsfeeder.api import NewsContext, make_server
+from newsfeeder.clock import SystemClock
+from newsfeeder.crawler import Crawler
+from newsfeeder.errors import NewsFeederError
+from newsfeeder.fetch import resolve_contact
+from newsfeeder.store import NewsStore
+
+SEC_HOST = "www.sec.gov"
+SEC_MIN_INTERVAL = 0.1          # SEC fair access: at most 10 requests per second (an external rule, not a preference)
+TICK_POLL_S = 1.0
+
+
+def finnhub_key_reader(instance):
+    """A callable giving the Finnhub key from the secrets directory ('' when absent); read on every use."""
+    path = instance.secrets_dir / "finnhub.key"
+
+    def read() -> str:
+        try:
+            return path.read_text().strip()
+        except OSError:
+            return ""
+    return read
+
+
+class StoreSettings:
+    """The crawler's inputs, read from news.db on each call."""
+
+    def __init__(self, store, key_reader, fetcher=None):
+        self.store, self.key_reader = store, key_reader
+        self._injected = fetcher
+        self._http = None
+        self._http_sig = None
+
+    def sources(self) -> list[dict]:
+        out = []
+        for s in settings.stored_sources(self.store):
+            if s.get("adapter") == "finnhub":
+                s = dict(s, params=dict(s.get("params") or {}, api_key=self.key_reader))
+            out.append(s)
+        return out
+
+    def watchlist(self) -> dict:
+        return settings.watchlist_names(self.store)
+
+    def fetcher(self):
+        """Rebuilt only when the domain list or the contact changed; SEC requests are paced at 10 per second."""
+        if self._injected is not None:
+            return self._injected
+        domains = tuple(settings.stored_domains(self.store))
+        contact = resolve_contact(self.store.get_setting(settings.CONTACT_KEY, ""))[0]
+        if (domains, contact) != self._http_sig:
+            self._http = news_sources.HttpFetcher(domains, contact=contact, host_intervals={SEC_HOST: SEC_MIN_INTERVAL})
+            self._http_sig = (domains, contact)
+        return self._http
+
+
+class _SettingsFetcher:
+    """What the Crawler calls: delegates to the current fetcher built from the latest settings."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def fetch(self, req, validators=None):
+        return self.cfg.fetcher().fetch(req, validators)
+
+
+def _crawl_thread(cfg, store, clock, stop, poll_s, out):
+    crawler = Crawler(store, _SettingsFetcher(cfg), clock, cfg.sources, cfg.watchlist)
+    while not stop.is_set():
+        try:
+            crawler.tick()
+        except Exception as e:          # a bad tick must not end the daemon
+            out(f"crawl tick failed: {type(e).__name__}: {e}")
+        stop.wait(poll_s)
+
+
+def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None, clock=None, poll_s=TICK_POLL_S,
+        handle_signals=True) -> int:
+    """Run the daemon in the foreground until `stop` is set or SIGTERM/SIGINT. Returns the exit code.
+
+    `port`, `fetcher`, `stop`, `on_ready(port)` and `clock` are for tests; a daemon start passes none of them."""
+    from newsfeeder.auth import AuthStore
+    out = out or (lambda text: print(text, flush=True))
+    clock = clock or SystemClock()
+    stop = stop or threading.Event()
+    try:
+        store = NewsStore(instance.news_db, clock)
+    except (NewsFeederError, OSError) as e:
+        out(f"error: newsfeeder could not open news.db: {e}")
+        return 1
+    try:
+        AuthStore(instance.auth_db, clock).close()            # creates the token file (mode 600) when absent
+        ctx = NewsContext(store=store, auth_db=instance.auth_db, clock=clock)
+        server = make_server(ctx, "127.0.0.1", instance.port if port is None else port)
+    except (NewsFeederError, OSError) as e:
+        store.close()
+        out(f"error: newsfeeder could not start: {e}")
+        return 1
+    if handle_signals:
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
+    cfg = StoreSettings(store, finnhub_key_reader(instance), fetcher)
+    crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out), name="crawler", daemon=True)
+    serving = threading.Thread(target=server.serve_forever, name="newsfeeder-api", daemon=True)
+    bound = server.server_address[1]
+    crawler.start()
+    serving.start()
+    out(f"newsfeeder up on 127.0.0.1:{bound} (instance {instance.name})")
+    if on_ready:
+        on_ready(bound)
+    stop.wait()
+    server.shutdown()
+    server.server_close()
+    crawler.join(timeout=30)
+    serving.join(timeout=5)
+    store.close()
+    out("newsfeeder stopped")
+    return 0
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_pid(instance):
+    """The pid in the pidfile when that process is alive, else None (a stale file is removed)."""
+    try:
+        pid = int(instance.pidfile.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if pid_alive(pid):
+        return pid
+    instance.pidfile.unlink(missing_ok=True)
+    return None
+
+
+def run_with_pidfile(instance, out=None, **kwargs) -> int:
+    """`run`, guarded by a pidfile: refuses when another daemon of this instance runs; removed on exit."""
+    out = out or (lambda text: print(text, flush=True))
+    existing = read_pid(instance)
+    if existing is not None and existing != os.getpid():
+        out(f"error: newsfeeder already runs for instance {instance.name} (pid {existing})")
+        return 1
+    instance.run_dir.mkdir(parents=True, exist_ok=True)
+    instance.pidfile.write_text(str(os.getpid()))
+    try:
+        return run(instance, out, **kwargs)
+    finally:
+        instance.pidfile.unlink(missing_ok=True)
