@@ -4,6 +4,9 @@ Standalone financial-news service: crawls the sources the user enables, stores i
 serves them over a **read-only REST API** (`/v1`, default port 8701) and to agents over an **MCP server and skill**
 (`newsfeeder mcp`). It does nothing else: no sentiment, no scores, no prices, no analysis, no orders.
 
+Siblings (separate repos, same shape and rules): `~/FinnancialDaemon/DataFeeder` (prices, port 8703) and the trading system
+(`~/agentic_trading`, which runs this program as a process and never imports it: `bin/trading feeds ...`). Do not couple to them.
+
 Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feeds_api.md` (REST contract),
 `docs/mcp.md` (MCP server and skill). If a doc and the code disagree, the code wins; fix the doc.
 

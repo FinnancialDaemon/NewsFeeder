@@ -7,7 +7,7 @@ tickers) in its own SQLite database and serves it over a small **read-only REST 
 prices. The planned layout is three separate projects:
 
 - **NewsFeeder** (this repo): financial news in, REST out.
-- **A financial data feeder** (future repo): IBKR, OpenBB and the like.
+- **[DataFeeder](https://github.com/FinnancialDaemon/DataFeeder)**: daily bars and quotes in, REST out (port 8703).
 - **The agentic analyst**: reads both over REST and determines the score.
 
 NewsFeeder imports nothing from the trading system (a test enforces it) and calls no other component.

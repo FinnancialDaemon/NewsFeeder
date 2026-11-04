@@ -14,13 +14,13 @@ Out of scope, by decision: sentiment scores, event typing, a "Reader" model (Fin
 data, charts, hourly or daily reviews, prices and bars, and anything that decides or places an order. Those belong to
 other projects:
 
-- a separate **financial data feeder** (IBKR, OpenBB, SEC fundamentals, bars and quotes), a future project of its own;
+- the separate **DataFeeder** project (`~/FinnancialDaemon/DataFeeder`, built 2026-11-04: bars and quotes, REST on port 8703; IBKR, OpenBB and fundamentals are future providers there);
 - the **agentic analyst**, which takes the data from both feeders and determines the score.
 
 ```
   news sources --> newsfeeder (news.db, REST :8701) --\
                                                        >--> agentic analyst --> score / proposals
-  IBKR, OpenBB --> financial data feeder (future) ----/
+  prices (Cboe, ...) --> DataFeeder (market.db, REST :8703) ---/
 ```
 
 ## Standalone decisions (2026-11-04)
@@ -96,7 +96,7 @@ No route writes anything; no module imports the trading system; a duplicate URL 
 
 ## Plan: news beyond stocks and ETFs (decision 2026-11-04)
 
-Goal: know more about bonds, funds, FX, commodities and crypto through **news only** (numbers such as yields and NAVs belong to the financial data feeder). Which feeds are enabled, which topics exist and their keywords are user state in `news.db`; shipped lists are labelled "example, not a recommendation".
+Goal: know more about bonds, funds, FX, commodities and crypto through **news only** (numbers such as yields and NAVs belong to the DataFeeder). Which feeds are enabled, which topics exist and their keywords are user state in `news.db`; shipped lists are labelled "example, not a recommendation".
 
 ### Live source check (2026-11-04, real fetcher + real RSS adapter)
 Verified live and ingested without errors, every item with a time: `fed_monetary` (15), `ecb_press` (15), `sec_press` (25), `cnbc_bonds` (30; mostly equity-mover headlines, check the mix), `marketwatch_bulletins` (10), `fxstreet` (30), `oilprice` (15), `cointelegraph` (30). They are in `EXAMPLE_SOURCES` / `EXAMPLE_ALLOWED_DOMAINS` (not enabled by default). `fed_press` works (one unexplained 404 in the first run, 200 on every retry). **Not working:** `treasury_press` (timeout twice, still unverified), TreasuryDirect (406), BIS/IMF (404), Vanguard/iShares (no feed), Morningstar/DailyFX (403), Banxico/NY Fed/St. Louis Fed (HTML, no RSS), EIA (non-standard format), CoinDesk and FRED blog (301/308: the fetcher does not follow redirects by design; would need the final URL). Yahoo per-symbol feed works but is stale for thin funds. Funds and bonds have almost no direct feeds: coverage comes from macro/rates feeds plus topic tags. **Not re-verified after the move** (the move was tested with fixtures and a local daemon only).
