@@ -1,0 +1,75 @@
+# Install and setup
+
+Two scripts at the repo root. Both are plain bash (3.2 and newer), safe to re-run, and work from any directory.
+
+## install.sh
+
+    ./install.sh [--no-mcp] [--with-tests] [--python PATH] [--dry-run] [-h]
+
+| Flag | Effect |
+|---|---|
+| (none) | `.venv` from `requirements.lock` + `requirements-mcp.lock`, then `pip install -e '.[mcp]'` |
+| `--no-mcp` | skip `requirements-mcp.lock` and the `[mcp]` extra (the core runs without the `mcp` package) |
+| `--with-tests` | also the `[test]` extra (pytest, respx) |
+| `--python PATH` | the Python 3.12 used to create `.venv` (default: `python3.12` on PATH) |
+| `--dry-run` | print each step, change nothing |
+
+Steps: (1) find Python 3.12, else stop with `brew install python@3.12` / `apt install python3.12 python3.12-venv` hints; (2) create `.venv`
+if absent (an existing one is kept); (3) `pip install -r` the lock files with the venv's own pip; (4) `pip install --no-deps -e .[extras]`
+(the lock files already pinned everything, so nothing is re-resolved); (5) `pip check`; (6) print what it did, what it left alone, and the next step.
+
+Never: system Python's pip, sudo, anything outside this folder, your data home, your shell profile, the network except pip's package downloads.
+A second run recreates nothing; it re-runs the (idempotent) pip installs. `--no-mcp` after a default install does not uninstall `mcp`.
+
+## setup.sh
+
+    ./setup.sh [--home DIR] [--instance NAME] [--non-interactive] [--contact EMAIL] [--allow-domain HOST]...
+               [--enable-source NAME:SECONDS]... [--watch SYMBOL[:Name]]... [--token-file PATH | --create-token]
+               [--token-name NAME] [--start] [--crawl-once] [--register-mcp] [--register-mcp-run]
+
+It wraps `.venv/bin/newsfeeder` (override with env `NEWSFEEDER_BIN`); `--home` / `--instance` are passed to every call (default: the
+program's own: `NEWSFEEDER_HOME` or `~/.newsfeeder`, instance `default`). Mechanism here, politics yours: **nothing is a default**.
+With no flags and `--non-interactive` it changes nothing and prints the status.
+
+Interactive mode (no `--non-interactive`) asks, with plain prompts, for: contact e-mail, domains to allow, sources as `NAME:SECONDS`, symbols
+to watch (`SYMBOL` or `SYMBOL:Company name`), a token file, and whether to start the daemon, crawl once, and show the MCP registration command.
+It first prints the shipped sources and domains, labelled "example, not a recommendation". An empty answer skips the step; an invalid answer
+is explained and asked again. Flags given on the command line are not asked again (a question is skipped when its flag is present).
+
+Validation happens before the first change: e-mail shape (not the placeholder), bare lowercase host name with a dot, source name that exists
+(`sources list`) with a positive numeric interval, symbol shape, company name 3-60 characters. One bad item aborts with exit code 2 and
+"nothing was changed".
+
+| Flag | What it does |
+|---|---|
+| `--contact` | `contact set` (SEC User-Agent) |
+| `--allow-domain` | `domains allow` (lower-cased) |
+| `--enable-source N:S` | `sources enable N --interval S` (adopts an example) |
+| `--watch S[:Name]` | `watch add S [Name]` |
+| `--token-file PATH` / `--create-token` | `tokens create NAME --file PATH` (name `--token-name`, default `mcp`; `--create-token` uses `<home>/secrets/<name>.token`). Mode 600, never printed. An existing file is left alone with a message. |
+| `--start` | `start`, which waits for `/v1/health` (an already running daemon is fine). A daemon with enabled sources crawls on its schedule, which uses the network. |
+| `--crawl-once` | `crawl once`: the only explicit fetch; never done unless asked |
+| `--register-mcp` | print `claude mcp add newsfeeder -- <abs path>/.venv/bin/newsfeeder [--home ... --instance ...] mcp [--token-file ...]` |
+| `--register-mcp-run` | also run it when `claude` is on PATH |
+
+At the end it prints `newsfeeder status` and the exact commands to start the daemon, crawl once and read the news. It makes no network call
+itself; only `newsfeeder` does, and only for `--start` / `--crawl-once` / the commands you run.
+
+Example (scripted, throwaway home):
+
+    ./setup.sh --non-interactive --home /tmp/nf --instance t --contact me@corp.com --allow-domain www.federalreserve.gov \
+        --enable-source fed_press:900 --watch NVDA:Nvidia --create-token --register-mcp
+
+## Registering the MCP server with an agent host
+
+The server is `newsfeeder mcp` on stdio, read-only, and needs a token file (setup `--create-token`) and a running daemon:
+
+    claude mcp add newsfeeder -- /abs/path/NewsFeeder/.venv/bin/newsfeeder mcp
+    claude mcp add newsfeeder -- /abs/path/NewsFeeder/.venv/bin/newsfeeder --home DIR --instance NAME mcp   # non-default data
+
+Copy `skills/newsfeeder/` into the host's skills folder. Other hosts: the same command and arguments in their MCP server config. See `mcp.md`.
+
+## Uninstall
+
+Delete `.venv` (and the repo folder if you want), and the data home (`~/.newsfeeder`, or the `--home` you used: `news.db`, tokens, logs).
+Stop the daemon first (`newsfeeder stop`) and remove the host registration (`claude mcp remove newsfeeder`). Nothing else is installed anywhere.

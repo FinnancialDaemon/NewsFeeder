@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# NewsFeeder setup wizard: a guided, re-runnable wrapper over the newsfeeder command line.
+# Mechanism here, politics yours: nothing is a default. An empty answer (or an omitted flag) skips that step.
+# Run ./install.sh first. See docs/install.md.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NF="${NEWSFEEDER_BIN:-$ROOT/.venv/bin/newsfeeder}"
+
+usage() {
+  cat <<'USAGE'
+Usage: ./setup.sh [options]
+
+  --home DIR              data directory (default: the program's own: NEWSFEEDER_HOME or ~/.newsfeeder)
+  --instance NAME         data set name (default: the program's own)
+  --non-interactive       ask nothing; do only what the flags below say (no flag = no change)
+  --contact EMAIL         your e-mail, sent to SEC in the User-Agent
+  --allow-domain HOST     allow the crawler to fetch HOST (repeatable)
+  --enable-source NAME:SECONDS   enable a source with your interval (repeatable; see: newsfeeder sources list)
+  --watch SYMBOL[:Name]   watch a symbol, optionally with a company name (repeatable)
+  --token-file PATH       create a reader API token (name from --token-name) in this new file, mode 600
+  --create-token          same, at <home>/secrets/<token-name>.token
+  --token-name NAME       token name (default: mcp)
+  --start                 start the daemon and check /v1/health
+  --crawl-once            fetch every enabled source now (the only step that reads the network besides --start)
+  --register-mcp          print the 'claude mcp add' command for the MCP server
+  --register-mcp-run      also run it, if 'claude' is on PATH
+  -h, --help              this text
+USAGE
+}
+
+HOME_ARG=""; INSTANCE_ARG=""; NONINT=0; CONTACT=""; TOKEN_FILE=""; CREATE_TOKEN=0; TOKEN_NAME="mcp"
+START=0; CRAWL=0; REG=0; REG_RUN=0
+DOMAINS=(); SOURCES=(); WATCH=()
+
+need() { [ $# -ge 2 ] || { echo "error: $1 needs a value" >&2; exit 2; }; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --home) need "$@"; HOME_ARG="$2"; shift ;;
+    --instance) need "$@"; INSTANCE_ARG="$2"; shift ;;
+    --non-interactive) NONINT=1 ;;
+    --contact) need "$@"; CONTACT="$2"; shift ;;
+    --allow-domain) need "$@"; DOMAINS+=("$2"); shift ;;
+    --enable-source) need "$@"; SOURCES+=("$2"); shift ;;
+    --watch) need "$@"; WATCH+=("$2"); shift ;;
+    --token-file) need "$@"; TOKEN_FILE="$2"; shift ;;
+    --create-token) CREATE_TOKEN=1 ;;
+    --token-name) need "$@"; TOKEN_NAME="$2"; shift ;;
+    --start) START=1 ;;
+    --crawl-once) CRAWL=1 ;;
+    --register-mcp) REG=1 ;;
+    --register-mcp-run) REG=1; REG_RUN=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ ! -x "$NF" ]; then
+  echo "error: $NF not found; run ./install.sh first" >&2
+  exit 1
+fi
+
+# pass-through arguments for every call of the program
+GLOBAL=()
+[ -n "$HOME_ARG" ] && GLOBAL+=(--home "$HOME_ARG")
+[ -n "$INSTANCE_ARG" ] && GLOBAL+=(--instance "$INSTANCE_ARG")
+nf() { "$NF" ${GLOBAL[@]+"${GLOBAL[@]}"} "$@"; }
+
+abs() { case "$1" in "~"|"~/"*) set -- "$HOME${1#\~}" ;; esac; case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
+if [ -n "$HOME_ARG" ]; then HOME_DIR="$(abs "$HOME_ARG")"
+elif [ -n "${NEWSFEEDER_HOME:-}" ]; then HOME_DIR="$(abs "$NEWSFEEDER_HOME")"
+else HOME_DIR="$HOME/.newsfeeder"; fi
+DEFAULT_TOKEN_PATH="$HOME_DIR/secrets/$TOKEN_NAME.token"
+
+# ---- validation (before any change) ------------------------------------------------------------------------
+EMAIL_RE='^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
+HOST_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+SRC_RE='^[a-z][a-z0-9_-]{0,39}$'
+NUM_RE='^[0-9]+(\.[0-9]+)?$'
+SYM_RE='^[A-Za-z][A-Za-z0-9.-]{0,9}$'
+TNAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$'
+
+# each check prints an error and returns 1 when invalid
+check_contact() {
+  [[ ${#1} -le 120 && "$1" =~ $EMAIL_RE && "$1" != "newsfeeder@example.com" ]] || { echo "error: not an e-mail address (use your own): '$1'" >&2; return 1; }
+}
+check_host() {
+  set -- "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"      # host names are case-insensitive
+  [[ "$1" =~ $HOST_RE ]] || { echo "error: not a bare host name such as www.sec.gov: '$1'" >&2; return 1; }
+}
+check_source() {
+  local name="${1%%:*}" secs="${1#*:}"
+  [[ "$1" == *:* && "$name" =~ $SRC_RE ]] || { echo "error: give NAME:SECONDS, for example fed_press:900 (got '$1')" >&2; return 1; }
+  [[ "$secs" =~ $NUM_RE ]] && awk "BEGIN{exit !($secs > 0)}" || { echo "error: seconds must be a positive number (got '$secs' for $name)" >&2; return 1; }
+}
+check_watch() {
+  local sym="${1%%:*}" name=""
+  [[ "$1" == *:* ]] && name="${1#*:}"
+  [[ "$sym" =~ $SYM_RE ]] || { echo "error: not a symbol (letters, digits, . or -; up to 10): '$sym'" >&2; return 1; }
+  if [ -n "$name" ]; then
+    [[ ${#name} -ge 3 && ${#name} -le 60 && "$name" != *[[:cntrl:]]* ]] || { echo "error: a company name must be 3-60 characters: '$name'" >&2; return 1; }
+  elif [[ "$1" == *: ]]; then
+    echo "error: empty name after ':' in '$1'" >&2; return 1
+  fi
+}
+
+# ---- interactive questions ---------------------------------------------------------------------------------
+ask() {   # ask PROMPT -> ANSWER (empty on EOF)
+  ANSWER=""
+  printf '%s ' "$1" >&2
+  IFS= read -r ANSWER || { ANSWER=""; echo >&2; }
+  ANSWER="${ANSWER#"${ANSWER%%[![:space:]]*}"}"; ANSWER="${ANSWER%"${ANSWER##*[![:space:]]}"}"
+}
+ask_list() {   # ask_list ARRAYNAME CHECKFN PROMPT : one entry per line, empty line ends, invalid is re-asked
+  local arr="$1" check="$2" prompt="$3"
+  while :; do
+    ask "$prompt"
+    [ -z "$ANSWER" ] && return 0
+    if "$check" "$ANSWER"; then eval "$arr+=(\"\$ANSWER\")"; fi
+  done
+}
+yes_no() { ask "$1 [y/N]:"; [[ "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]; }
+
+if [ "$NONINT" = 0 ]; then
+  echo "NewsFeeder setup. Nothing is a default: an empty answer skips a step. Re-run any time."
+  echo "(data home: $HOME_DIR; instance: ${INSTANCE_ARG:-default})"
+  echo
+  if [ -z "$CONTACT" ]; then
+    echo "SEC refuses clients without a contact address. It is sent in the User-Agent."
+    while :; do
+      ask "Your e-mail (empty = skip):"
+      [ -z "$ANSWER" ] && break
+      if check_contact "$ANSWER"; then CONTACT="$ANSWER"; break; fi
+    done
+  fi
+  if [ ${#DOMAINS[@]} -eq 0 ] && [ ${#SOURCES[@]} -eq 0 ]; then
+    echo
+    echo "Shipped examples (example, not a recommendation):"
+    nf sources list || true
+    nf domains list || true
+    echo
+    ask_list DOMAINS check_host "Domain to allow, one per line (empty = done):"
+    ask_list SOURCES check_source "Source to enable as NAME:SECONDS, one per line (empty = done):"
+  fi
+  if [ ${#WATCH[@]} -eq 0 ]; then
+    echo
+    ask_list WATCH check_watch "Symbol to watch as SYMBOL or SYMBOL:Company name (empty = done):"
+  fi
+  if [ -z "$TOKEN_FILE" ] && [ "$CREATE_TOKEN" = 0 ]; then
+    echo
+    echo "A reader token lets an agent or script read the news. It is written to a file (mode 600), never printed."
+    ask "File for a token named '$TOKEN_NAME' (empty = skip; for example $DEFAULT_TOKEN_PATH):"
+    TOKEN_FILE="$ANSWER"
+  fi
+  [ "$START" = 0 ] && yes_no "Start the daemon now?" && START=1
+  [ "$CRAWL" = 0 ] && yes_no "Crawl the enabled sources once now (reads the network)?" && CRAWL=1
+  [ "$REG" = 0 ] && yes_no "Show the command that registers the MCP server with Claude Code?" && REG=1
+  echo
+fi
+
+# validate everything given by flags or answers; any error aborts before the first change
+BAD=0
+[ -n "$CONTACT" ] && { check_contact "$CONTACT" || BAD=1; }
+for ((i=0; i<${#DOMAINS[@]}; i++)); do DOMAINS[$i]="$(printf '%s' "${DOMAINS[$i]}" | tr '[:upper:]' '[:lower:]')"; done
+for d in ${DOMAINS[@]+"${DOMAINS[@]}"}; do check_host "$d" || BAD=1; done
+for s in ${SOURCES[@]+"${SOURCES[@]}"}; do check_source "$s" || BAD=1; done
+for w in ${WATCH[@]+"${WATCH[@]}"}; do check_watch "$w" || BAD=1; done
+if [ -n "$TOKEN_FILE$([ "$CREATE_TOKEN" = 1 ] && echo x)" ]; then
+  [[ "$TOKEN_NAME" =~ $TNAME_RE ]] || { echo "error: bad token name '$TOKEN_NAME'" >&2; BAD=1; }
+fi
+if [ ${#SOURCES[@]} -gt 0 ]; then
+  KNOWN="$(nf sources list | sed -nE 's/^ *([a-z][a-z0-9_-]*) +[a-z0-9_]+ +(enabled|disabled|example) .*/\1/p')"
+  for s in ${SOURCES[@]+"${SOURCES[@]}"}; do
+    printf '%s\n' "$KNOWN" | grep -qx -- "${s%%:*}" || { echo "error: unknown source '${s%%:*}'; known: $(echo $KNOWN)" >&2; BAD=1; }
+  done
+fi
+if [ "$BAD" = 1 ]; then echo "setup stopped: nothing was changed." >&2; exit 2; fi
+
+# ---- apply -------------------------------------------------------------------------------------------------
+RC=0
+step() { echo "-> newsfeeder $*"; }
+[ -n "$CONTACT" ] && { step contact set "$CONTACT"; nf contact set "$CONTACT"; }
+for d in ${DOMAINS[@]+"${DOMAINS[@]}"}; do step domains allow "$d"; nf domains allow "$d"; done
+for s in ${SOURCES[@]+"${SOURCES[@]}"}; do step sources enable "${s%%:*}" --interval "${s#*:}"; nf sources enable "${s%%:*}" --interval "${s#*:}"; done
+for w in ${WATCH[@]+"${WATCH[@]}"}; do
+  if [[ "$w" == *:* ]]; then step watch add "${w%%:*}" "${w#*:}"; nf watch add "${w%%:*}" "${w#*:}"
+  else step watch add "$w"; nf watch add "$w"; fi
+done
+
+TOKEN_PATH=""
+if [ -n "$TOKEN_FILE" ]; then TOKEN_PATH="$(abs "$TOKEN_FILE")"
+elif [ "$CREATE_TOKEN" = 1 ]; then TOKEN_PATH="$DEFAULT_TOKEN_PATH"; fi
+if [ -n "$TOKEN_PATH" ]; then
+  if [ -e "$TOKEN_PATH" ]; then
+    echo "token file $TOKEN_PATH already exists: left alone (remove it first, or use 'newsfeeder tokens rotate')"
+  else
+    step tokens create "$TOKEN_NAME" --file "$TOKEN_PATH"; nf tokens create "$TOKEN_NAME" --file "$TOKEN_PATH"
+  fi
+fi
+
+if [ "$START" = 1 ]; then
+  step start
+  OUT="$(nf start 2>&1)" && echo "$OUT" || { echo "$OUT"; case "$OUT" in *"already runs"*) ;; *) RC=1 ;; esac; }
+fi
+if [ "$CRAWL" = 1 ]; then step crawl once; nf crawl once || { echo "crawl once did not succeed (see above)"; RC=1; }; fi
+
+# ---- summary and next commands -----------------------------------------------------------------------------
+echo
+echo "== status =="
+nf status || RC=1
+echo
+
+OPTS=""
+[ -n "$HOME_ARG" ] && OPTS+=" --home $(printf '%q' "$HOME_DIR")"
+[ -n "$INSTANCE_ARG" ] && OPTS+=" --instance $(printf '%q' "$INSTANCE_ARG")"
+CMD="$(printf '%q' "$ROOT/.venv/bin/newsfeeder")$OPTS"
+echo "Next commands:"
+echo "  start the daemon:  $CMD start        (foreground: $CMD run; stop: $CMD stop)"
+echo "  crawl once:        $CMD crawl once"
+echo "  read the news:     $CMD news --window 1d"
+echo "  REST:              curl -H \"Authorization: Bearer \$TOKEN\" http://127.0.0.1:<port>/v1/news?window=1d   (see: $CMD tokens create NAME)"
+
+if [ "$REG" = 1 ]; then
+  MCP_CMD="claude mcp add newsfeeder -- $CMD"
+  [ -n "$TOKEN_PATH" ] && [ "$TOKEN_PATH" != "$HOME_DIR/secrets/mcp.token" ] && MCP_CMD+=" mcp --token-file $(printf '%q' "$TOKEN_PATH")" || MCP_CMD+=" mcp"
+  echo
+  echo "Register the MCP server with Claude Code:"
+  echo "  $MCP_CMD"
+  if [ "$REG_RUN" = 1 ]; then
+    if command -v claude >/dev/null 2>&1; then
+      eval "$MCP_CMD" || { echo "claude mcp add failed"; RC=1; }
+    else
+      echo "  'claude' is not on PATH: run the command above where it is installed"
+    fi
+  fi
+fi
+exit $RC

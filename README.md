@@ -14,10 +14,15 @@ NewsFeeder imports nothing from the trading system (a test enforces it) and call
 
 ## Install and run
 
-    python3.12 -m venv .venv
-    .venv/bin/pip install -r requirements.lock && .venv/bin/pip install -e .
-    .venv/bin/pip install -r requirements-mcp.lock && .venv/bin/pip install -e '.[mcp]'   # optional: the agent tools
-    .venv/bin/pip install -e '.[test]' && .venv/bin/pytest    # tests, no network
+    ./install.sh              # .venv from the pinned lock files, MCP included (--no-mcp, --with-tests, --python PATH, --dry-run)
+    ./setup.sh                # guided, re-runnable configuration; an empty answer skips a step, nothing is a default
+
+`setup.sh` also runs without questions, for scripts and tests (details and every flag in `docs/install.md`):
+
+    ./setup.sh --non-interactive --contact you@example.com --allow-domain www.federalreserve.gov \
+        --enable-source fed_press:900 --watch NVDA:Nvidia --create-token --start --register-mcp
+
+The same steps by hand, with the command line the scripts wrap:
 
     newsfeeder contact set you@example.com    # SEC refuses agents without a contact
     newsfeeder sources list                   # nothing is enabled by default; examples are listed
@@ -33,11 +38,14 @@ NewsFeeder imports nothing from the trading system (a test enforces it) and call
     newsfeeder tokens create mcp --file ~/.newsfeeder/secrets/mcp.token
     claude mcp add newsfeeder -- $PWD/.venv/bin/newsfeeder mcp
 
+Tests: `./install.sh --with-tests && .venv/bin/pytest` (no network).
+
 Options (also as env vars): `--home` / `NEWSFEEDER_HOME` (default `~/.newsfeeder`), `--instance` /
 `NEWSFEEDER_INSTANCE` (default `default`), `--port` / `NEWSFEEDER_PORT` (default 8701; 8801 for instance `live`).
 `python -m newsfeeder --instance paper --home DIR --port N` runs the daemon in the foreground.
 
 ## Docs
+- `docs/install.md`: `install.sh` and `setup.sh` (flags, what each step does and never does, uninstall, MCP registration).
 - `docs/feeds.md`: design, decisions, status, plan.
 - `docs/feeds_api.md`: the REST contract for consumers (routes, fields, auth, errors, trust rules).
 - `docs/mcp.md` and `skills/newsfeeder/SKILL.md`: the MCP server for agents and the skill that teaches reading it.
