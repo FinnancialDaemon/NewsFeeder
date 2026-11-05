@@ -15,6 +15,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from newsfeeder import settings
 from newsfeeder.clock import Clock, SystemClock
 
 SCHEMA = """
@@ -44,6 +45,21 @@ CREATE TABLE IF NOT EXISTS settings_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
     key TEXT NOT NULL, old_value TEXT, new_value TEXT NOT NULL
 );
+-- Ticker lists (the user's named groups of watched symbols; managed at the CLI only, see lists.py). Members are
+-- soft-removed (removed_at) so history is kept; nothing here ever deletes news.
+CREATE TABLE IF NOT EXISTS lists (
+    name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS list_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, symbol TEXT NOT NULL,
+    added_at TEXT NOT NULL, removed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS lists_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
+    subject TEXT NOT NULL, old_value TEXT, new_value TEXT
+);
+CREATE INDEX IF NOT EXISTS list_members_list ON list_members (list, removed_at);
+CREATE INDEX IF NOT EXISTS list_members_symbol ON list_members (symbol, removed_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(title, body);
 CREATE TABLE IF NOT EXISTS source_health (
     source TEXT PRIMARY KEY, ok INTEGER NOT NULL, detail TEXT, at TEXT NOT NULL,
@@ -184,7 +200,10 @@ class NewsStore:
             r = self.db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
             return self._item(r) if r else None
 
-    def query(self, *, since=None, until=None, window=None, ticker=None, source=None, limit=50, before=None) -> dict:
+    def query(self, *, since=None, until=None, window=None, ticker=None, source=None, limit=50, before=None,
+              list_name=None, market_wide=None) -> dict:
+        """`list_name`: items tagged with a current member of that list (`default` = the legacy watchlist).
+        `market_wide` True: only items with no ticker tag; False: only items with at least one ticker."""
         if window is not None and since is not None:
             raise ValueError("since and window are exclusive")
         if window is not None:
@@ -201,6 +220,18 @@ class NewsStore:
             where.append("i.source = ?"); args.append(source)
         if ticker:
             where.append("i.id IN (SELECT item_id FROM item_tickers WHERE ticker = ?)"); args.append(ticker.upper())
+        if list_name:
+            if list_name == "default":
+                syms = settings.stored_watch(self)
+                marks = ",".join("?" * len(syms)) or "NULL"
+                where.append(f"i.id IN (SELECT item_id FROM item_tickers WHERE ticker IN ({marks}))"); args += syms
+            else:
+                where.append("i.id IN (SELECT item_id FROM item_tickers WHERE ticker IN "
+                             "(SELECT symbol FROM list_members WHERE list = ? AND removed_at IS NULL))"); args.append(list_name)
+        if market_wide is True:
+            where.append("i.id IN (SELECT item_id FROM item_tickers WHERE ticker IS NULL)")
+        elif market_wide is False:
+            where.append("i.id IN (SELECT item_id FROM item_tickers WHERE ticker IS NOT NULL)")
         if before:
             ts, _, bid = str(before).rpartition("|")
             if not ts or not bid.isdigit():

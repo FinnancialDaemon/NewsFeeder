@@ -13,7 +13,7 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 ## Layout
 - `src/newsfeeder/`: `api.py` (REST), `auth.py` (`nf_...` tokens, `newsfeeder-auth.db`), `crawler.py`, `sources.py`
   (adapters + fetcher + domain allow-list), `fetch.py`, `tagging.py` (rule-based tickers), `store.py` (`news.db`),
-  `settings.py`, `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
+  `settings.py`, `lists.py` (named ticker lists, plain, CLI-managed), `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
 - `install.sh` (venv from the lock files, idempotent, no sudo, `--dry-run`) and `setup.sh` (wizard over the CLI; `--non-interactive` for
   scripts; docs in `docs/install.md`) live at the repo root; tests in `tests/test_install_setup.py`.
 - `skills/newsfeeder/SKILL.md`: how an agent should read the news (untrusted-text rules).

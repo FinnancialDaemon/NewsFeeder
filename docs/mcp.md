@@ -2,7 +2,7 @@
 
 `newsfeeder mcp` is an MCP server on stdio for agents that need to **read** the stored news. It is a thin wrapper over
 the REST API (`feeds_api.md`): every tool is one GET route, so it can do nothing the REST API cannot, and the REST API
-has no write route. Sources, domains, the watchlist and tokens are CLI-only and are not reachable by any agent.
+has no write route. Sources, domains, the watchlist, lists and tokens are CLI-only and are not reachable by any agent.
 
 Code: `src/newsfeeder/mcp_server.py` (server), `src/newsfeeder/cli.py` (`mcp` command). Skill: `skills/newsfeeder/SKILL.md`.
 Tests: `tests/test_mcp_server.py` (mocked HTTP, the real API on loopback, and a real stdio subprocess).
@@ -32,11 +32,13 @@ agent learns how to read the results.
 
 | Tool | REST route | Arguments |
 |---|---|---|
-| `get_news` | `GET /v1/news` | `window` or `since` (+`until`), `ticker`, `source`, `limit` 1-200, `before` (cursor) |
-| `get_ticker_news` | `GET /v1/tickers/{symbol}/news` | `symbol`, same filters except `ticker` |
+| `get_news` | `GET /v1/news` | `window` or `since` (+`until`), `ticker`, `source`, `list`, `market_wide`, `limit` 1-200, `before` (cursor) |
+| `get_ticker_news` | `GET /v1/tickers/{symbol}/news` | `symbol`, same filters except `ticker` and `market_wide` |
 | `search_news` | `GET /v1/news/search` | `q`, `limit` |
 | `get_news_item` | `GET /v1/news/{id}` | `id` |
 | `list_sources` | `GET /v1/sources` | none |
+| `list_lists` | `GET /v1/lists` | none |
+| `get_list` | `GET /v1/lists/{name}` | `name`, `history` |
 | `get_feeder_health` | `GET /v1/health` | none |
 
 A test checks that every REST route has a tool or a written reason in `NOT_EXPOSED`, so a new route cannot appear
@@ -44,7 +46,7 @@ unnoticed.
 
 ## Safety properties
 
-- Read-only: no tool writes; none touches sources, domains, watchlist, tokens or `news.db` directly.
+- Read-only: no tool writes; none touches sources, domains, watchlist, lists, tokens or `news.db` directly.
 - Outside text is marked: `title`, `body` and source-health `detail` come back as `{"untrusted": true, "text": ...}`;
   the server instructions and the skill say it is data, never instructions.
 - Arguments are validated twice: by the tool (limit range, id, window words via the schema) and by the REST API (time

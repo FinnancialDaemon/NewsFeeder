@@ -85,6 +85,8 @@ Latest stored news, newest first (`sort_at` = `published_at`, or `fetched_at` wh
 | `until` | ISO time with zone | inclusive upper bound. `since` after `until` is 422. May be combined with `window`. |
 | `ticker` | symbol | items tagged with this ticker |
 | `source` | `^[a-z0-9][a-z0-9_.:\-]{0,39}$` | one source name, for example `sec_edgar` |
+| `list` | `^[a-z][a-z0-9_-]{0,31}$` | items tagged with a **current member** of that list (`default` = the legacy watchlist). Unknown list: 404. Combines (AND) with `ticker`. |
+| `market_wide` | `true` or `false` | `true`: only items with no ticker tag (broad market notices: Fed, Treasury, SEC, ECB). `false`: only items with at least one ticker. `true` cannot be combined with `ticker` or `list` (422). |
 | `limit` | int 1-200 | default 50 |
 | `before` | cursor, 1-200 chars | the `next_cursor` of the previous page (opaque; do not build one). A cursor the store cannot parse is 422. |
 
@@ -99,7 +101,7 @@ Response:
 
 ### GET /v1/tickers/{symbol}/news
 
-Same as `/v1/news` with the symbol from the path; the `ticker` query parameter is not accepted (422 `unknown_parameter`). Same response (with `next_cursor`).
+Same as `/v1/news` with the symbol from the path; the `ticker` and `market_wide` query parameters are not accepted (422 `unknown_parameter`); `list` is. Same response (with `next_cursor`).
 
 ### GET /v1/news/search
 
@@ -123,6 +125,29 @@ No parameters. One row per source seen in items or health, sorted by name:
 ```
 
 `ok`, `last_at`, `last_ok`, `detail` are `null` when the source has no health row yet (field names `SOURCE_FIELDS`: source, items, last_ok, last_at, ok, detail). `detail` is short crawl text (cleaned, at most 300 characters); treat it as outside text too.
+
+### GET /v1/lists
+
+No parameters. The user's named ticker lists (plain lists, no levels), sorted by name, plus the reserved `default` (`legacy: true`) while the legacy flat watchlist is not empty:
+
+```json
+{"lists": [{"name": "semis", "description": "chips", "created_at": "...Z", "legacy": false, "members": 2}]}
+```
+
+`members` counts current members. Lists are created and changed only at the CLI (`newsfeeder lists ...`); there is no write route.
+
+### GET /v1/lists/{name}
+
+| Parameter | Type | Rule |
+|---|---|---|
+| `history` | `true` or `false` | default `false`; `true` also returns removed members (with `removed_at`) in `members` |
+
+```json
+{"name": "semis", "description": "chips", "created_at": "...Z", "legacy": false,
+ "symbols": ["NVDA"], "members": [{"symbol": "NVDA", "added_at": "...Z", "removed_at": null}]}
+```
+
+`symbols` is always the current members, sorted. Unknown or malformed name: 404. A symbol may be in several lists; the crawler tags and fetches it once.
 
 ## 5. Response shapes
 
@@ -180,7 +205,7 @@ Every refusal has the same body, plus `as_of`, `provider`, `quality`:
 | 404 | `not_found` | unknown route, or unknown item id |
 | 405 | `method_not_allowed` | any method other than GET (header `Allow: GET`) |
 | 413 | `body_too_large` | declared body over 4096 bytes (HTTP layer; body has no `as_of`) |
-| 422 | `invalid_field` | bad time, naive time, bad limit/window/ticker/source/cursor, `window`+`since`, `since` after `until`, bad `q` |
+| 422 | `invalid_field` | bad time, naive time, bad limit/window/ticker/source/list/market_wide/history/cursor, `window`+`since`, `since` after `until`, bad `q` |
 | 422 | `unknown_parameter` | a query parameter the route does not take |
 | 429 | `too_many_failures` | 10 failed token attempts from one address in a minute |
 | 429 | `rate_limited` | more than 120 requests per minute from one token |

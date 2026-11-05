@@ -16,6 +16,9 @@ anything, and it holds no scores, prices or opinions: you read items and form yo
 | News on one symbol | `get_ticker_news` (`symbol`, same filters) |
 | Anything mentioning some words | `search_news` (`q`, 1-200 chars; no search syntax) |
 | One item in full | `get_news_item` (`id` from another result) |
+| What the user watches (named lists) | `list_lists`, then `get_list` (`name`) |
+| News on one list | `get_news` with `list` |
+| Broad market notices (Fed, Treasury, SEC, ECB) | `get_news` with `market_wide=true` |
 | What is covered, is a source failing | `list_sources` |
 | Is the feeder up | `get_feeder_health` |
 
@@ -36,6 +39,9 @@ anything, and it holds no scores, prices or opinions: you read items and form yo
 
 - Start narrow: `get_ticker_news` with `window` `1d`, then widen to `1w` or `1mo` only if needed.
 - Times in `since` / `until` need a time zone (`2026-11-03T00:00:00Z`). `window` and `since` cannot be combined.
+- Lists are the user's named groups of tickers (`favorites`, `portfolios`, ...); a ticker can be in several. `list` keeps
+  items tagged with a current member. You cannot create or change lists (CLI only): if a list is missing, say so.
+  `market_wide=true` cannot be combined with `ticker` or `list`; an item can be in both views only through different tags.
 - Paging: if the reply has `next_cursor`, call the same tool again with the same arguments plus `before=<cursor>`.
   Keep `since` fixed while paging (a `window` is recomputed on every call). Do not invent cursors.
 - `limit` is 1-200 (default 50). Do not poll in a loop: the API allows 120 requests a minute per token.
@@ -47,4 +53,4 @@ anything, and it holds no scores, prices or opinions: you read items and form yo
   `newsfeeder tokens create mcp --file <path>`. You cannot fix it.
 - "unreachable": the daemon is down (`newsfeeder start`).
 - No sources or no matching ticker: the user chooses sources and the watchlist (`newsfeeder sources enable`,
-  `newsfeeder watch add`). Report the gap; do not guess the news from memory.
+  `newsfeeder watch add`, `newsfeeder lists add NAME SYMBOL`). Report the gap; do not guess the news from memory.

@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from newsfeeder import lists as lists_mod
 from newsfeeder.auth import AuthStore
 from newsfeeder.clock import Clock
 from newsfeeder.errors import AuthError, ConfigError
@@ -50,7 +51,8 @@ TICKER_FIELDS = ("ticker", "method", "confidence")
 SOURCE_FIELDS = ("source", "items", "last_ok", "last_at", "ok", "detail")
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.:\-]{0,39}$")
-NEWS_PARAMS = {"since", "until", "window", "ticker", "source", "limit", "before"}
+NEWS_PARAMS = {"since", "until", "window", "ticker", "source", "limit", "before", "list", "market_wide"}
+LIST_NAME_RE = lists_mod.NAME_RE
 
 
 class ApiError(Exception):
@@ -136,6 +138,8 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/news/{{id}}", "item", SCOPE),
     _route("GET", f"{P}/tickers/{{symbol}}/news", "ticker_news", SCOPE),
     _route("GET", f"{P}/sources", "sources", SCOPE),
+    _route("GET", f"{P}/lists", "lists", SCOPE),
+    _route("GET", f"{P}/lists/{{name}}", "list_one", SCOPE),
 )
 
 
@@ -296,7 +300,7 @@ class NewsApp:
                 "next_cursor": result.get("next_cursor") if isinstance(result, dict) else None}
 
     def _news_args(self, query, *, ticker=None) -> dict:
-        _unknown(query, NEWS_PARAMS - ({"ticker"} if ticker else set()))
+        _unknown(query, NEWS_PARAMS - ({"ticker", "market_wide"} if ticker else set()))
         args = {"limit": _limit(query)}
         if "window" in query and ("since" in query):
             _fail(422, "invalid_field", "window and since are exclusive: give one", "feeds request validation")
@@ -317,6 +321,20 @@ class NewsApp:
             if not query["before"] or len(query["before"]) > CURSOR_MAX:
                 _fail(422, "invalid_field", "before is not a valid cursor", "feeds request validation")
             args["before"] = query["before"]
+        if "list" in query:
+            name = query["list"]
+            if not LIST_NAME_RE.match(name):
+                _fail(422, "invalid_field", "list is not a valid list name", "feeds request validation")
+            if name != lists_mod.LEGACY and lists_mod.get_list(self.ctx.store, name) is None:
+                _fail(404, "not_found", "no such list", "feeds resources")
+            args["list_name"] = name
+        if "market_wide" in query:
+            if query["market_wide"] not in ("true", "false"):
+                _fail(422, "invalid_field", "market_wide must be true or false", "feeds request validation")
+            if query["market_wide"] == "true" and ("ticker" in query or "list" in query):
+                _fail(422, "invalid_field", "market_wide=true cannot be combined with ticker or list",
+                      "feeds request validation")
+            args["market_wide"] = query["market_wide"] == "true"
         if ticker is not None:
             args["ticker"] = ticker
         elif "ticker" in query:
@@ -345,6 +363,27 @@ class NewsApp:
         if item is None:
             _fail(404, "not_found", "no such item", "feeds resources")
         return {"item": public_item(item)}
+
+    def _h_lists(self, params, query):
+        """The user's named ticker lists (read-only; changed only at the CLI). `default` is the legacy watchlist."""
+        _unknown(query, set())
+        store = self.ctx.store
+        return {"lists": [{"name": r["name"], "description": r["description"], "created_at": r["created_at"],
+                           "legacy": r["legacy"], "members": len(lists_mod.members(store, r["name"]))}
+                          for r in lists_mod.list_lists(store)]}
+
+    def _h_list_one(self, params, query):
+        _unknown(query, {"history"})
+        history = query.get("history", "false")
+        if history not in ("true", "false"):
+            _fail(422, "invalid_field", "history must be true or false", "feeds request validation")
+        name = params["name"]
+        row = lists_mod.get_list(self.ctx.store, name) if LIST_NAME_RE.match(name) else None
+        if row is None:
+            _fail(404, "not_found", "no such list", "feeds resources")
+        full = lists_mod.members(self.ctx.store, name, history == "true")
+        return {"name": row["name"], "description": row["description"], "created_at": row["created_at"],
+                "legacy": row["legacy"], "symbols": lists_mod.list_symbols(self.ctx.store, name), "members": full}
 
     def _h_sources(self, params, query):
         _unknown(query, set())

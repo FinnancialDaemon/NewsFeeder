@@ -6,10 +6,12 @@
     sources list|enable NAME --interval SECONDS|disable NAME
     domains list|allow HOST|deny HOST                (the crawler's domain allow-list)
     watch list|add SYMBOL [NAME ...]|rm SYMBOL      (the symbols the ticker tagger looks for)
+    lists list|show NAME [--history]|create NAME [--description T]|rm NAME|rename OLD NEW|add NAME SYMBOL...|
+          remove NAME SYMBOL...|adopt-watch NAME|export NAME|import NAME [FILE|-]   (named ticker lists)
     names list|set SYMBOL NAME [NAME ...]|rm SYMBOL  (company names the tagger matches)
     contact show|set EMAIL                           (sent to SEC in the User-Agent)
     crawl once                                       (every enabled source now; the daemon does this on a schedule)
-    news [SYMBOL] [--window W | --since ISO] [--until ISO] [--source S] [--limit N]
+    news [SYMBOL] [--window W | --since ISO] [--until ISO] [--source S] [--list NAME] [--market-wide] [--limit N]
     status
     tokens create NAME [--ttl 30d]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
 
@@ -29,7 +31,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from newsfeeder import config, daemon, settings, sources as news_sources
+from newsfeeder import config, daemon, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError
@@ -66,6 +68,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _names(args, store, out)
             if cmd == "watch":
                 return _watch(args, store, out)
+            if cmd == "lists":
+                return _lists(args, store, out)
             if cmd == "contact":
                 return _contact(args, store, out)
             if cmd == "crawl":
@@ -228,6 +232,78 @@ def _names(args, store, out):
     return 0
 
 
+def _lists(args, store, out):
+    """Named ticker lists. A symbol may be in many lists; the watched set is the union, each symbol once."""
+    cmd = args.lists_cmd
+    kw = {"actor": ACTOR}
+    try:
+        if cmd == "list":
+            rows = lists.list_lists(store)
+            for r in rows:
+                n = len(lists.members(store, r["name"]))
+                out(f"{r['name']:16} {n:>4} symbols  {r['description']}")
+            if not rows:
+                out("no lists; create one with: lists create NAME")
+            return 0
+        name = args.name.strip().lower()
+        if cmd == "show":
+            row = lists.get_list(store, name)
+            if row is None:
+                out(f"error: no list {name!r}")
+                return 2
+            out(f"{name}" + (" (legacy flat watchlist, read-only here)" if row["legacy"] else "")
+                + (f": {row['description']}" if row["description"] else ""))
+            for m in lists.members(store, name, history=args.history):
+                gone = f", removed {m['removed_at']}" if m["removed_at"] else ""
+                others = [x for x in lists.lists_of(store, m["symbol"]) if x != name]
+                out(f"  {m['symbol']:10} since {m['added_at'] or '-'}{gone}"
+                    + (f"   (also in: {', '.join(others)})" if others and not m["removed_at"] else ""))
+            return 0
+        if cmd == "export":
+            if lists.get_list(store, name) is None:
+                out(f"error: no list {name!r}")
+                return 2
+            for sym in lists.list_symbols(store, name):
+                out(sym)
+            return 0
+        if cmd == "import":
+            text = sys.stdin.read() if args.file in (None, "-") else Path(args.file).expanduser().read_text()
+            syms = lists.parse_symbols(text)              # all-or-nothing: validated before the first change
+            if not syms:
+                out("error: no symbols to import")
+                return 2
+            if name == lists.LEGACY:
+                raise lists.ListsError("'default' is the legacy watchlist: import into a real list")
+            if lists.get_list(store, name) is None:
+                lists.create_list(store, name, "", reason=f"lists import {name}", **kw)
+            new = lists.add_members(store, name, syms, reason=f"lists import {name}", **kw)
+            out(f"{name}: imported {len(new)} new of {len(syms)} symbols")
+            return 0
+        if cmd == "create":
+            lists.create_list(store, name, args.description or "", reason=f"lists create {name}", **kw)
+            out(f"list {name}: created")
+        elif cmd == "rm":
+            lists.remove_list(store, name, reason=f"lists rm {name}", **kw)
+            out(f"list {name}: removed (history and stored news are kept)")
+        elif cmd == "rename":
+            lists.rename_list(store, name, args.new, reason=f"lists rename {name} {args.new}", **kw)
+            out(f"list {name}: renamed to {args.new.strip().lower()}")
+        elif cmd == "add":
+            new = lists.add_members(store, name, args.symbols, reason=f"lists add {name}", **kw)
+            out(f"{name}: " + (f"added {', '.join(new)}" if new else "no change"))
+        elif cmd == "remove":
+            done = lists.remove_members(store, name, args.symbols, reason=f"lists remove {name}", **kw)
+            out(f"{name}: removed {', '.join(done)} (history kept; stored news kept)")
+        else:  # adopt-watch
+            moved = lists.adopt_watch(store, name, reason=f"lists adopt-watch {name}", **kw)
+            out(f"moved {len(moved)} symbols from the legacy watchlist into list {name}" if moved
+                else "the legacy watchlist is empty: nothing to move")
+    except NewsFeederError as e:
+        out(f"error: {e}")
+        return 2
+    return 0
+
+
 def _contact(args, store, out):
     stored = store.get_setting(settings.CONTACT_KEY, "")
     if args.contact_cmd == "show":
@@ -281,6 +357,16 @@ def _news(args, store, out):
         kw["source"] = args.source
     if args.symbol:
         kw["ticker"] = args.symbol.upper()
+    if args.list:
+        kw["list_name"] = args.list.strip().lower()
+        if kw["list_name"] != lists.LEGACY and lists.get_list(store, kw["list_name"]) is None:
+            out(f"error: no list {kw['list_name']!r}")
+            return 2
+    if args.market_wide:
+        if args.symbol or args.list:
+            out("error: --market-wide cannot be combined with a symbol or --list")
+            return 2
+        kw["market_wide"] = True
     for it in store.query(**kw)["items"]:
         when = (it["published_at"] or it["fetched_at"])[:16] + ("*" if it.get("time_estimated") else " ")
         tickers = ",".join(t["ticker"] or "-" for t in it["tickers"]) or "-"
@@ -436,6 +522,28 @@ def build_parser():
     wa.add_argument("symbol")
     wa.add_argument("names", nargs="*", metavar="NAME")
     ws.add_parser("rm").add_argument("symbol")
+    ls = fs.add_parser("lists", help="named ticker lists (favorites, portfolios, semis, ...); CLI-only, the API reads them")
+    lss = ls.add_subparsers(dest="lists_cmd", required=True)
+    lss.add_parser("list", help="every list with its symbol count (`default` = the legacy watchlist)")
+    lsh = lss.add_parser("show", help="members of a list (and the other lists each is in)")
+    lsh.add_argument("name")
+    lsh.add_argument("--history", action="store_true", help="include removed members")
+    lc = lss.add_parser("create")
+    lc.add_argument("name")
+    lc.add_argument("--description")
+    lss.add_parser("rm", help="remove a list (history and news are kept)").add_argument("name")
+    lr = lss.add_parser("rename")
+    lr.add_argument("name")
+    lr.add_argument("new")
+    for cmd_name, hlp in (("add", "add symbols to a list"), ("remove", "remove symbols from a list (history kept)")):
+        la = lss.add_parser(cmd_name, help=hlp)
+        la.add_argument("name")
+        la.add_argument("symbols", nargs="+", metavar="SYMBOL")
+    lss.add_parser("adopt-watch", help="move the legacy watchlist into a list (idempotent)").add_argument("name")
+    lss.add_parser("export", help="print the symbols, one per line").add_argument("name")
+    li = lss.add_parser("import", help="add symbols from a file or stdin (one per line; all-or-nothing)")
+    li.add_argument("name")
+    li.add_argument("file", nargs="?", help="file, or - / omitted for stdin")
     nm = fs.add_parser("names", help="company names the ticker tagger matches (none shipped)")
     nms = nm.add_subparsers(dest="names_cmd", required=True)
     nms.add_parser("list", help="each watched symbol with its names; flags symbols with none")
@@ -455,6 +563,8 @@ def build_parser():
     n.add_argument("--since", help="ISO time (exclusive with --window)")
     n.add_argument("--until", help="ISO time")
     n.add_argument("--source")
+    n.add_argument("--list", help="only items tagged with a current member of this list")
+    n.add_argument("--market-wide", action="store_true", help="only items with no ticker (Fed, Treasury, SEC, ECB, ...)")
     n.add_argument("--limit", type=int, default=20)
     fs.add_parser("status", help="item counts, source health, daemon state")
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")

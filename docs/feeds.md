@@ -50,6 +50,7 @@ Tables (UTC timestamps, source time zone kept):
 - `item_tickers`: `item_id`, `ticker`, `method` (source_meta | watchlist_match | manual; `reader` is reserved and never written here), `confidence`. One story, many tickers; "no ticker" items get a single row with ticker NULL so broad market news is kept.
 - `items_fts`: FTS5 over title and body. `source_health`: per-source last result and consecutive failures.
 - `settings`, `settings_history`: the user's choices and their change log.
+- `lists(name PK, description, created_at)`, `list_members(list, symbol, added_at, removed_at)`, `lists_history`: named ticker lists (see Ticker lists).
 - `facts`: empty, unused (compatibility, see above).
 - Raw text is kept with `raw_hash` so any row can be audited.
 
@@ -75,21 +76,31 @@ Adapters (`sources.ADAPTERS`): `rss`, `company_rss` (URL template with `{symbol}
 ## Ticker tagging (built: `tagging.py`, rule-based, no model)
 Evidence in order, each tag with `method` and `confidence`: source metadata (SEC symbol or the symbol of a per-ticker request; `source_meta`, 1.0); cashtag, `(NVDA)` or exchange-prefixed symbol (`watchlist_match`, 0.9); bare upper-case symbol (0.8, only for symbols of 3+ letters and when the title is not all caps); company name from `news_company_names` (0.7, name of 3+ characters, word boundary). Items that match nothing get one row with ticker NULL. Method `manual` is allowed by the store; no CLI sets it yet. Tagging is metadata about the article (which instrument it mentions), not analysis, so it stays in scope.
 
+## Ticker lists (built 2026-11-05: `lists.py`)
+Decision 2026-11-05: the user groups tickers in **named plain lists** (`favorites`, `portfolios`, `semis`, `energy`, ...). **No levels** here (the DataFeeder has levels because it has data kinds and rates; news has none).
+- A ticker may be in several lists. The **watched set** (tagger and per-ticker feeds `company_rss`, `yahoo_rss`, `finnhub`, `sec_edgar`) is the union of the legacy `news_watchlist` setting and the active members of every list, each symbol once: it is tagged once and fetched once however many lists hold it. Company names (`names`) are per symbol and apply to every holder.
+- The legacy flat watchlist keeps working (`watch ...`) and shows as the reserved read-only list `default`. `lists adopt-watch NAME` moves it into a real list (manual; running it again moves nothing).
+- Names: `^[a-z][a-z0-9_-]{0,31}$`; symbols pass the same check as `watch`. Removing a member sets `removed_at` and keeps the row; removing a list soft-removes its members; neither deletes stored news. Every change is a `lists_history` row (actor, reason, old and new value). Renaming moves the members and their history.
+- CLI only manages: `lists list|show NAME [--history]|create NAME [--description T]|rm NAME|rename OLD NEW|add NAME SYM...|remove NAME SYM...|adopt-watch NAME|export NAME|import NAME [FILE|-]`. `export` prints one symbol per line; `import` accepts that format (comments with `#`), validates every symbol before the first change (all-or-nothing) and creates the list if missing, so a list can be copied to another feeder by hand (the DataFeeder has the same two commands).
+- REST and MCP only read: `GET /v1/lists`, `GET /v1/lists/{name}?history=`; `GET /v1/news` and the ticker route take `list=NAME` (items tagged with a **current** member; a removed ticker no longer matches). CLI: `news --list NAME`.
+- Market-wide items (ticker NULL: Fed, Treasury, SEC, ECB notices) stay stored and are filterable: `GET /v1/news?market_wide=true` (`news --market-wide`). Which such sources run is the user's choice; none is enabled by default and none was enabled by this change.
+- `news.db` stays snapshot-compatible: the tables are `CREATE IF NOT EXISTS`, an older file gains them on open.
+
 ## REST API v1 (built, read-only: `api.py`)
 Stdlib HTTP server on 127.0.0.1. Every route is GET; anything else is 405.
-- `GET /v1/news?since=ISO&until=ISO&window=1m|1h|1d|1w|1mo|1y&ticker=X&source=S&limit=N&before=CURSOR`: newest first. `since` and `window` are exclusive; `since` and `until` are inclusive; `limit` 1-200 in the API (the store allows 500); the cursor is `sort_at|id` (opaque to clients).
-- `GET /v1/news/search?q=...&limit=N` (FTS5; every word is quoted, so user text is never FTS syntax), `GET /v1/news/{id}`, `GET /v1/tickers/{symbol}/news`, `GET /v1/sources`, `GET /v1/health` (public).
+- `GET /v1/news?since=ISO&until=ISO&window=1m|1h|1d|1w|1mo|1y&ticker=X&source=S&list=NAME&market_wide=true|false&limit=N&before=CURSOR`: newest first. `since` and `window` are exclusive; `since` and `until` are inclusive; `limit` 1-200 in the API (the store allows 500); the cursor is `sort_at|id` (opaque to clients).
+- `GET /v1/news/search?q=...&limit=N` (FTS5; every word is quoted, so user text is never FTS syntax), `GET /v1/news/{id}`, `GET /v1/tickers/{symbol}/news`, `GET /v1/sources`, `GET /v1/lists`, `GET /v1/lists/{name}`, `GET /v1/health` (public).
 - Items return a closed field set (see `feeds_api.md`). Windows: 1mo = 30 days, 1y = 365 days. The cut-off uses `published_at`, falling back to `fetched_at` with `time_estimated: true`.
 - Refusals are `{code, reason, rule}`; responses carry `as_of`, `provider`, `quality`; authenticated calls are audited; failed-token attempts are throttled; a bind beyond loopback is refused without TLS.
 - Scope: only `read:untrusted` tokens are served (raw title and body).
 
 ## CLI and daemon (built: `cli.py`, `daemon.py`)
-`newsfeeder [--home DIR] [--instance NAME] [--port N] COMMAND`: `run` (default), `start`, `stop`, `sources list|enable|disable`, `domains list|allow|deny`, `watch list|add|rm`, `names list|set|rm`, `contact show|set`, `crawl once`, `news`, `status`, `tokens create|list|revoke|rotate|audit`. Every setting command writes `news.db` directly (no token needed: the CLI is run by the owner of the machine); the daemon picks the change up on its next tick. `status` warns while no contact is set (SEC refuses agents without one).
+`newsfeeder [--home DIR] [--instance NAME] [--port N] COMMAND`: `run` (default), `start`, `stop`, `sources list|enable|disable`, `domains list|allow|deny`, `watch list|add|rm`, `lists ...`, `names list|set|rm`, `contact show|set`, `crawl once`, `news`, `status`, `tokens create|list|revoke|rotate|audit`. Every setting command writes `news.db` directly (no token needed: the CLI is run by the owner of the machine); the daemon picks the change up on its next tick. `status` warns while no contact is set (SEC refuses agents without one).
 
 The daemon is one process: the API server thread plus a crawler thread sharing one `NewsStore` (lock-guarded connection). It exits 1 if `news.db` cannot be opened or the port is taken; SIGTERM/SIGINT stop it cleanly; a pidfile prevents a second daemon per instance.
 
 ## MCP server and skill (built 2026-11-04: `mcp_server.py`, `skills/newsfeeder/`)
-`newsfeeder mcp` serves six read-only tools (one per REST GET route) on stdio for any agent; text fields are marked untrusted; optional extra `[mcp]`. Details: `docs/mcp.md`.
+`newsfeeder mcp` serves eight read-only tools (one per REST GET route) on stdio for any agent; text fields are marked untrusted; optional extra `[mcp]`. Details: `docs/mcp.md`.
 
 ## Safety properties (tested)
 No route writes anything; no module imports the trading system; a duplicate URL is stored once; one failing source does not stop the others; the window filter is exact at the boundaries; nothing is fetched until a source is enabled; the API returns only the closed field set; the token store never holds or logs a secret; `news.db` passes the trading snapshot checks.
