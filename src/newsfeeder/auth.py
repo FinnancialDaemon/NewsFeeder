@@ -123,8 +123,15 @@ def _parse_token(token):
 
 class AuthStore:
     def __init__(self, path, clock):
-        self.path = Path(path)
+        """`path`: the SQLite file; or a `pgdb.PgDb` (the Postgres backend: the token tables live in the same schema as the
+        news, created by the store, and the pool belongs to the store, so `close` leaves it open)."""
         self.clock = clock
+        if not isinstance(path, (str, os.PathLike)):
+            self.path, self._db, self._owns = None, path, False
+            self._integrity = path.integrity_errors
+            return
+        self._owns, self._integrity = True, (sqlite3.IntegrityError,)
+        self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Created private from the first byte; the busy timeout lets the CLI and API handlers wait for each other.
         os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
@@ -142,7 +149,8 @@ class AuthStore:
             raise
 
     def close(self):
-        self._db.close()
+        if self._owns:
+            self._db.close()
 
     # ---- helpers -------------------------------------------------------------------------
     def _now(self) -> datetime:
@@ -204,7 +212,7 @@ class AuthStore:
                                  "VALUES (?,?,?,?,?,?)",
                                  (token_id, name, json.dumps(scopes), _sha(secret), _ts(now), _ts(now + ttl)))
                 self._audit("create", token_id=token_id, name=name, detail=f"scopes={','.join(scopes)} ttl={ttl}")
-        except sqlite3.IntegrityError:  # another process created the same name between our check and insert
+        except self._integrity:  # another process created the same name between our check and insert
             deny(f"an active token named {name!r} exists; revoke or rotate it first")
         return token_id, f"nf_{token_id}_{secret}"
 

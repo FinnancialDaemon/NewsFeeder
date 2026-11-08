@@ -1,5 +1,9 @@
 """News store: `news.db` (SQLite, WAL, FTS5), the feeder's own file (docs/feeds.md).
 
+`NewsStore` is the SQLite backend (the default); `pgstore.PostgresNewsStore` subclasses it for the optional PostgreSQL
+backend and swaps only what differs (connection, insert-with-id, NULL-safe equality, the search layer). `dbconfig.open_store`
+picks one. Both keep the same tables and return the same results in the same order.
+
 Holds every crawled item with times, source, link and tickers. All times are UTC, stored as fixed-width ISO strings
 so text order is time order. Outside text (title, body) is data: it is stored and returned verbatim and never
 interpreted here. Window cut-offs use `published_at`, falling back to `fetched_at` when the source gave no time;
@@ -17,6 +21,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from newsfeeder import settings
 from newsfeeder.clock import Clock, SystemClock
+from newsfeeder.errors import ConfigError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -71,6 +76,7 @@ CREATE INDEX IF NOT EXISTS items_source_time ON items (source, published_at);
 CREATE INDEX IF NOT EXISTS items_title_source ON items (title, source, published_at);
 CREATE INDEX IF NOT EXISTS item_tickers_ticker ON item_tickers (ticker, item_id);
 """
+TABLES = ("items", "item_tickers", "settings", "settings_history", "lists", "list_members", "lists_history", "source_health")
 METHODS = ("source_meta", "watchlist_match", "reader", "manual")
 WINDOWS = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "1d": timedelta(days=1),
            "1w": timedelta(weeks=1), "1mo": timedelta(days=30), "1y": timedelta(days=365)}
@@ -116,16 +122,37 @@ def _clean(text, limit):
     return _CTRL.sub(" ", text or "")[:limit]
 
 
+def search_words(q: str) -> list[str]:
+    """The words of a search text (letters, digits, underscore). User text is never search syntax, on either backend."""
+    return re.findall(r"\w+", q or "")
+
+
 def _fts_query(q: str) -> str:
     """Each word as a quoted FTS5 term, so user text can never be FTS syntax."""
-    words = re.findall(r"\w+", q or "")
-    return " ".join(f'"{w}"' for w in words)
+    return " ".join(f'"{w}"' for w in search_words(q))
+
+
+def _table(name: str) -> str:
+    if name not in TABLES:
+        raise ValueError(f"unknown table {name!r}")
+    return name
 
 
 class NewsStore:
-    def __init__(self, path, clock: Clock | None = None):
+    """The SQLite backend (the default)."""
+    kind = "sqlite"
+    _IS = "IS"                      # NULL-safe equality (Postgres: IS NOT DISTINCT FROM)
+
+    def __init__(self, path, clock: Clock | None = None, *, readonly: bool = False):
+        """`readonly=True` (the migration source): the file must exist; nothing is created, switched or written."""
         self.clock = clock or SystemClock()
         self._lock = threading.RLock()
+        if readonly:
+            if not Path(path).exists():
+                raise ConfigError(f"no SQLite database at {path}")
+            self.db = sqlite3.connect(f"{Path(path).absolute().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            return
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -135,6 +162,36 @@ class NewsStore:
     def close(self) -> None:
         with self._lock:
             self.db.close()
+
+    def acquire_writer_lock(self) -> None:
+        """One crawler per store. SQLite relies on the daemon's pidfile; Postgres takes an advisory lock (pgstore.py)."""
+
+    def check_writer_lock(self) -> None:
+        """Raises ConfigError when a held writer lock was lost (Postgres only; SQLite has none)."""
+
+    # whole-table export/import, for `newsfeeder db migrate` (migrate.py) ------------------------------------
+    def table_count(self, table: str) -> int:
+        return self.db.execute(f"SELECT COUNT(*) FROM {_table(table)}").fetchone()[0]
+
+    def stream_rows(self, table: str, columns, order: str, size: int = 5000):
+        """Rows of `table` (tuples of `columns`) in `order`, in batches, without holding the table in memory."""
+        cur = self.db.execute(f"SELECT {', '.join(columns)} FROM {_table(table)} ORDER BY {order}")
+        while batch := cur.fetchmany(size):
+            yield [tuple(r) for r in batch]
+
+    def import_rows(self, table: str, columns, rows) -> None:
+        self.db.executemany(f"INSERT INTO {_table(table)} ({', '.join(columns)}) VALUES ({','.join('?' * len(columns))})", rows)
+
+    def clear_table(self, table: str) -> None:
+        self.db.execute(f"DELETE FROM {_table(table)}")
+        if table == "items":
+            self.db.execute("DELETE FROM items_fts")
+
+    def finish_import(self, tables) -> None:
+        """Called once after an import: SQLite rebuilds its FTS5 index from the copied items (Postgres re-seats counters)."""
+        if "items" in tables:
+            self.db.execute("DELETE FROM items_fts")
+            self.db.execute("INSERT INTO items_fts (rowid, title, body) SELECT id, title, body FROM items")
 
     normalise_url = staticmethod(normalise_url)
 
@@ -150,18 +207,22 @@ class NewsStore:
             row = self.db.execute("SELECT id FROM items WHERE url=?", (nurl,)).fetchone()
             if row is None:
                 row = self.db.execute(
-                    "SELECT id FROM items WHERE title=? AND source=? AND published_at IS ?", (title, source, pub)).fetchone()
+                    f"SELECT id FROM items WHERE title=? AND source=? AND published_at {self._IS} ?", (title, source, pub)).fetchone()
             if row is not None:
                 return row["id"], False
             raw_hash = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()
-            cur = self.db.execute(
-                "INSERT INTO items (source, url, title, body, published_at, published_tz, fetched_at, sort_at, raw_hash, lang)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (source, nurl, title, body, pub, published_tz, fetched, pub or fetched, raw_hash, lang))
-            item_id = cur.lastrowid
-            self.db.execute("INSERT INTO items_fts (rowid, title, body) VALUES (?,?,?)", (item_id, title, body))
-            self.db.commit()
+            with self.db:
+                item_id = self._insert_item((source, nurl, title, body, pub, published_tz, fetched, pub or fetched, raw_hash, lang))
             return item_id, True
+
+    def _insert_item(self, values) -> int:
+        """Insert one item row (and, on SQLite, its FTS5 row); returns the new id. Runs inside the caller's transaction."""
+        cur = self.db.execute(
+            "INSERT INTO items (source, url, title, body, published_at, published_tz, fetched_at, sort_at, raw_hash, lang)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)", values)
+        item_id = cur.lastrowid
+        self.db.execute("INSERT INTO items_fts (rowid, title, body) VALUES (?,?,?)", (item_id, values[2], values[3]))
+        return item_id
 
     def add_tickers(self, item_id: int, tags) -> None:
         """tags: [(ticker or None, method, confidence)]. A repeat of the same (ticker, method) is ignored."""
@@ -170,14 +231,13 @@ class NewsStore:
             if method not in METHODS:
                 raise ValueError(f"unknown tag method {method!r}")
             rows.append((item_id, ticker.upper() if ticker else None, method, float(confidence)))
-        with self._lock:
+        with self._lock, self.db:
             for r in rows:
-                exists = self.db.execute("SELECT 1 FROM item_tickers WHERE item_id=? AND ticker IS ? AND method=?",
+                exists = self.db.execute(f"SELECT 1 FROM item_tickers WHERE item_id=? AND ticker {self._IS} ? AND method=?",
                                          r[:3]).fetchone()
                 if not exists:
                     self.db.execute("INSERT INTO item_tickers (item_id, ticker, method, confidence) VALUES (?,?,?,?)", r)
             self.db.execute("UPDATE items SET status='tagged' WHERE id=? AND status='new'", (item_id,))
-            self.db.commit()
 
     def archive_before(self, cutoff: datetime):
         """Retention hook (user politics, not built in step 1): archive to Parquet then delete older items."""
@@ -186,7 +246,8 @@ class NewsStore:
     # reads --------------------------------------------------------------------------------------------------
     def _tickers(self, item_id):
         rows = self.db.execute("SELECT ticker, method, confidence FROM item_tickers WHERE item_id=? "
-                               "ORDER BY confidence DESC, ticker", (item_id,)).fetchall()
+                               "ORDER BY confidence DESC, (ticker IS NOT NULL), ticker, method",
+                               (item_id,)).fetchall()
         return [{"ticker": r["ticker"], "method": r["method"], "confidence": r["confidence"]} for r in rows]
 
     def _item(self, r) -> dict:
@@ -247,15 +308,19 @@ class NewsStore:
         return {"items": items, "next_cursor": nxt}
 
     def search(self, q: str, limit: int = 50) -> list[dict]:
-        match = _fts_query(q)
-        if not match:
+        """Items whose title or body contain every word of `q` (whole words, case-insensitive), newest first."""
+        words = search_words(q)
+        if not words:
             return []
         limit = max(1, min(int(limit), 500))
         with self._lock:
-            rows = self.db.execute(
-                "SELECT i.* FROM items_fts f JOIN items i ON i.id = f.rowid WHERE items_fts MATCH ? "
-                "ORDER BY i.sort_at DESC, i.id DESC LIMIT ?", (match, limit)).fetchall()
-            return [self._item(r) for r in rows]
+            return [self._item(r) for r in self._search_rows(words, limit)]
+
+    def _search_rows(self, words, limit):
+        """The search layer of this backend: SQLite FTS5. Same result set and order as the Postgres layer."""
+        return self.db.execute(
+            "SELECT i.* FROM items_fts f JOIN items i ON i.id = f.rowid WHERE items_fts MATCH ? "
+            "ORDER BY i.sort_at DESC, i.id DESC LIMIT ?", (" ".join(f'"{w}"' for w in words), limit)).fetchall()
 
     def ticker_news(self, symbol: str, **kwargs) -> dict:
         return self.query(ticker=symbol, **kwargs)
@@ -278,7 +343,7 @@ class NewsStore:
             raise ValueError("a setting change needs an actor and a reason")
         new = json.dumps(value, sort_keys=True)
         stamp = fmt_time(self.clock.now())
-        with self._lock:
+        with self._lock, self.db:
             r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
             if r is not None and r["value"] == new:
                 return False
@@ -287,14 +352,13 @@ class NewsStore:
                             (key, new, stamp))
             self.db.execute("INSERT INTO settings_history (at, actor, reason, key, old_value, new_value) VALUES (?,?,?,?,?,?)",
                             (stamp, actor, reason, key, r["value"] if r else None, new))
-            self.db.commit()
             return True
 
     # source health ------------------------------------------------------------------------------------------
     def record_source_health(self, source: str, ok: bool, detail: str, at: datetime) -> None:
         stamp = _input_time(at)
         detail = _clean(detail, 300)
-        with self._lock:
+        with self._lock, self.db:
             prev = self.db.execute("SELECT consecutive_failures, last_ok_at FROM source_health WHERE source=?",
                                    (source,)).fetchone()
             fails = 0 if ok else (prev["consecutive_failures"] + 1 if prev else 1)
@@ -304,7 +368,6 @@ class NewsStore:
                 "ON CONFLICT(source) DO UPDATE SET ok=excluded.ok, detail=excluded.detail, at=excluded.at, "
                 "last_ok_at=excluded.last_ok_at, consecutive_failures=excluded.consecutive_failures",
                 (source, 1 if ok else 0, detail, stamp, last_ok, fails))
-            self.db.commit()
 
     def source_health(self) -> list[dict]:
         with self._lock:

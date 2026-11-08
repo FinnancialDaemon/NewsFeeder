@@ -14,6 +14,7 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 - `src/newsfeeder/`: `api.py` (REST), `auth.py` (`nf_...` tokens, `newsfeeder-auth.db`), `crawler.py`, `sources.py`
   (adapters + fetcher + domain allow-list), `fetch.py`, `tagging.py` (rule-based tickers), `store.py` (`news.db`),
   `settings.py`, `lists.py` (named ticker lists, plain, CLI-managed), `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
+  Optional Postgres backend: `dbconfig.py` (which backend, DSN secrecy, `open_store`), `pgdb.py` + `pgstore.py` (imported only when active), `migrate.py`, `dbcmd.py` (`newsfeeder db ...`).
 - `install.sh` (venv from the lock files, idempotent, no sudo, `--dry-run`) and `setup.sh` (wizard over the CLI; `--non-interactive` for
   scripts; docs in `docs/install.md`) live at the repo root; tests in `tests/test_install_setup.py`.
 - `skills/newsfeeder/SKILL.md`: how an agent should read the news (untrusted-text rules).
@@ -21,7 +22,7 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 
 ## Environment
 - Python 3.12, always in `.venv` (never install into system Python): `./install.sh --with-tests` (see `docs/install.md`).
-- Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned; ask before adding one and pin it
+- Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned (`psycopg` is an optional extra like `mcp`: `./install.sh --with-postgres`, `requirements-postgres.lock`); ask before adding one and pin it
   in `pyproject.toml` and the lock files.
 - Data lives outside the repo: `NEWSFEEDER_HOME` (default `~/.newsfeeder`), instance via `--instance`. Tests use a temp
   home; never point tests or experiments at a real home you care about. Secrets (tokens, `finnhub.key`) stay outside the repo.
@@ -40,6 +41,11 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 - The `mcp` package is an optional extra; the core must run (and its tests pass) without importing it.
 - **Scripts:** `install.sh` never uses system pip or sudo; `setup.sh` only calls the `newsfeeder` CLI (no direct DB or network access), validates
   all input before the first change, adopts no default (empty answer or missing flag = skip), never prints a token and never overwrites a token file.
+- **Storage:** SQLite `news.db` by default; PostgreSQL optional, one backend active at a time (`<instance>/backend.json`, or `NEWSFEEDER_DB_URL`).
+  The core runs and its tests pass without `psycopg`. The DSN lives only in `<home>/secrets/postgres-<instance>.dsn` (mode 600) or the
+  environment: never in a database, repo, log, error, argv or script output. One writer per Postgres schema (advisory lock). Every store
+  feature (search, lists, tagging, export/import, tokens) must behave identically on both; shared tests run on both.
+  Postgres tests need `NEWSFEEDER_TEST_PG_DSN` (local server, throwaway schemas) and skip otherwise.
 - Keep `docs/feeds_api.md` in sync with `api.py`; every change ships with tests.
 
 ## Working style

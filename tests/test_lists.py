@@ -25,10 +25,9 @@ A = {"actor": "t", "reason": "t"}
 
 
 @pytest.fixture
-def store(tmp_path):
-    s = NewsStore(tmp_path / "news.db", FakeClock(T0))
-    yield s
-    s.close()
+def store(make_store, store_kind):
+    """Lists, tagging, export/import and the list filters run on SQLite and, when NEWSFEEDER_TEST_PG_DSN is set, PostgreSQL."""
+    return make_store(store_kind, FakeClock(T0))
 
 
 def add_item(store, n, tickers, minutes_ago=0):

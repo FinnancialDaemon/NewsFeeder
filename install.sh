@@ -6,9 +6,11 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: ./install.sh [--no-mcp] [--with-tests] [--python PATH] [--dry-run] [-h]
+Usage: ./install.sh [--no-mcp] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
 
   --no-mcp        skip requirements-mcp.lock and the [mcp] extra (the core runs without them)
+  --with-postgres also install requirements-postgres.lock and the [postgres] extra (psycopg 3), needed only to
+                  use PostgreSQL instead of SQLite; installs no server
   --with-tests    also install the [test] extra (pytest, respx)
   --python PATH   use this Python 3.12 interpreter to create .venv (default: python3.12 on PATH)
   --dry-run       print the steps without creating or installing anything
@@ -16,10 +18,11 @@ Usage: ./install.sh [--no-mcp] [--with-tests] [--python PATH] [--dry-run] [-h]
 USAGE
 }
 
-NO_MCP=0; WITH_TESTS=0; DRY=0; PY=""
+NO_MCP=0; WITH_PG=0; WITH_TESTS=0; DRY=0; PY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-mcp) NO_MCP=1 ;;
+    --with-postgres) WITH_PG=1 ;;
     --with-tests) WITH_TESTS=1 ;;
     --dry-run) DRY=1 ;;
     --python)
@@ -79,6 +82,10 @@ pip() { run "$VPY" -m pip "$@"; }     # always the venv's pip, never the system 
 LOCKS=(-r requirements.lock)
 EXTRAS=""
 if [ "$NO_MCP" = 0 ]; then LOCKS+=(-r requirements-mcp.lock); EXTRAS="mcp"; fi
+if [ "$WITH_PG" = 1 ]; then
+  [ -f requirements-postgres.lock ] || { echo "error: requirements-postgres.lock not found in $ROOT" >&2; exit 1; }
+  LOCKS+=(-r requirements-postgres.lock); EXTRAS="${EXTRAS:+$EXTRAS,}postgres"
+fi
 [ "$WITH_TESTS" = 1 ] && EXTRAS="${EXTRAS:+$EXTRAS,}test"
 say "installing pinned dependencies: ${LOCKS[*]}"
 pip install --disable-pip-version-check "${LOCKS[@]}"; DID+=("installed locked dependencies")
@@ -98,5 +105,6 @@ say "done$([ "$DRY" = 1 ] && echo ' (dry run: nothing was changed)')."
 say "$([ "$DRY" = 1 ] && echo "would do" || echo "did"): $(IFS=';'; echo "${DID[*]-nothing}")"
 say "left alone: ${KEPT[*]-nothing}; system Python, other projects, your data home (~/.newsfeeder) and shell profile"
 [ "$NO_MCP" = 1 ] && say "mcp: skipped (--no-mcp); add later with: ./install.sh"
+[ "$WITH_PG" = 0 ] && say "PostgreSQL driver: not installed (use --with-postgres; SQLite needs nothing)"
 say ""
 say "next step: ./setup.sh"

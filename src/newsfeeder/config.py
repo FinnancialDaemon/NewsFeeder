@@ -2,7 +2,9 @@
 
     NEWSFEEDER_HOME (default ~/.newsfeeder)        --home DIR overrides it
       secrets/                    finnhub.key (mode 600), outside any repo
-      instances/<name>/           news.db (items + settings), newsfeeder-auth.db, run/, logs/
+      secrets/postgres-<name>.dsn the PostgreSQL connection string, only if you chose that backend (mode 600)
+      instances/<name>/           news.db (items + settings), newsfeeder-auth.db, backend.json (which storage backend is
+                                  active: sqlite or postgres), run/, logs/
 
 An instance name separates data sets (for example `paper` and `live`, as the trading system does). The layout is
 compatible with a trading home: `--home ~/.trading --instance paper` puts `news.db` where the trading system already
@@ -45,6 +47,10 @@ class Instance:
     def auth_db(self) -> Path: return self.root / "newsfeeder-auth.db"
     @property
     def secrets_dir(self) -> Path: return self.home / "secrets"
+    @property
+    def backend_file(self) -> Path: return self.root / "backend.json"
+    @property
+    def pg_dsn_file(self) -> Path: return self.secrets_dir / f"postgres-{self.name}.dsn"
     @property
     def pidfile(self) -> Path: return self.run_dir / "newsfeeder.pid"
     @property

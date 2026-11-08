@@ -14,9 +14,9 @@ from newsfeeder import settings, sources as news_sources
 from newsfeeder.api import NewsContext, make_server
 from newsfeeder.clock import SystemClock
 from newsfeeder.crawler import Crawler
-from newsfeeder.errors import NewsFeederError
+from newsfeeder.errors import ConfigError, NewsFeederError
 from newsfeeder.fetch import resolve_contact
-from newsfeeder.store import NewsStore
+from newsfeeder import dbconfig
 
 SEC_HOST = "www.sec.gov"
 SEC_MIN_INTERVAL = 0.1          # SEC fair access: at most 10 requests per second (an external rule, not a preference)
@@ -77,9 +77,17 @@ class _SettingsFetcher:
         return self.cfg.fetcher().fetch(req, validators)
 
 
-def _crawl_thread(cfg, store, clock, stop, poll_s, out):
+def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None):
     crawler = Crawler(store, _SettingsFetcher(cfg), clock, cfg.sources, cfg.watchlist)
     while not stop.is_set():
+        try:
+            store.check_writer_lock()        # Postgres: the single-writer lock must still be held, else stop
+        except ConfigError as e:
+            out(f"error: {e}")
+            if lost is not None:
+                lost.set()
+            stop.set()
+            return
         try:
             crawler.tick()
         except Exception as e:          # a bad tick must not end the daemon
@@ -97,13 +105,14 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     clock = clock or SystemClock()
     stop = stop or threading.Event()
     try:
-        store = NewsStore(instance.news_db, clock)
+        store = dbconfig.open_store(instance, clock, writer=True)     # Postgres: refuses when another crawler holds the lock
     except (NewsFeederError, OSError) as e:
-        out(f"error: newsfeeder could not open news.db: {e}")
+        out(f"error: newsfeeder could not open its database: {e}")
         return 1
     try:
-        AuthStore(instance.auth_db, clock).close()            # creates the token file (mode 600) when absent
-        ctx = NewsContext(store=store, auth_db=instance.auth_db, clock=clock)
+        auth_db = dbconfig.auth_target(instance, store)
+        AuthStore(auth_db, clock).close()                     # SQLite: creates the token file (mode 600) when absent
+        ctx = NewsContext(store=store, auth_db=auth_db, clock=clock)
         server = make_server(ctx, "127.0.0.1", instance.port if port is None else port)
     except (NewsFeederError, OSError) as e:
         store.close()
@@ -113,7 +122,8 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
     cfg = StoreSettings(store, finnhub_key_reader(instance), fetcher)
-    crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out), name="crawler", daemon=True)
+    lost = threading.Event()
+    crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out, lost), name="crawler", daemon=True)
     serving = threading.Thread(target=server.serve_forever, name="newsfeeder-api", daemon=True)
     bound = server.server_address[1]
     crawler.start()
@@ -128,7 +138,7 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     serving.join(timeout=5)
     store.close()
     out("newsfeeder stopped")
-    return 0
+    return 1 if lost.is_set() else 0
 
 
 def pid_alive(pid: int) -> bool:

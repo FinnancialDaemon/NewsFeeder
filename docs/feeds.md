@@ -54,6 +54,27 @@ Tables (UTC timestamps, source time zone kept):
 - `facts`: empty, unused (compatibility, see above).
 - Raw text is kept with `raw_hash` so any row can be audited.
 
+## Optional PostgreSQL backend (decision 2026-11-08; `dbconfig.py`, `pgdb.py`, `pgstore.py`, `migrate.py`, `dbcmd.py`)
+- **One backend per instance, never both.** SQLite is the default. PostgreSQL (plain, no extension) is chosen with `newsfeeder db use
+  sqlite|postgres`, which writes `<instance>/backend.json` (outside any database). `NEWSFEEDER_DB_URL` (`postgresql://...` or `sqlite`)
+  overrides it, for tests and containers. It takes effect at the next daemon/API/MCP start.
+- **Extra, not core:** `psycopg[binary]` 3 and `psycopg-pool`, pinned in `pyproject.toml` (`[postgres]`) and `requirements-postgres.lock`;
+  `./install.sh --with-postgres`. The core and its tests import neither (a test enforces it).
+- **Connection string:** `<home>/secrets/postgres-<instance>.dsn`, mode 600 (a looser file is refused), or `NEWSFEEDER_DB_URL`. It is read
+  from stdin or a file (`--dsn-stdin`, `--dsn-file`), never from argv, and never printed, logged or stored in a database; errors are scrubbed.
+- **Layout:** schema `newsfeeder_<instance>`, the same tables and columns as SQLite with Postgres types; text keys use `COLLATE "C"` so
+  ordering matches SQLite. **Tokens and audit** live in the same schema (no `newsfeeder-auth.db` on this backend).
+- **Single writer:** the daemon and `crawl once` take a Postgres advisory lock (per schema); a second writer refuses to start. Readers (API,
+  CLI) use a connection pool.
+- **Search is per backend** and returns the same items in the same order (`sort_at` desc, `id` desc): SQLite FTS5 (`items_fts`) versus
+  Postgres `tsvector` (`simple` configuration) with a GIN index. Words are AND-ed. Known difference: SQLite's tokenizer folds diacritics
+  (unicode61), Postgres `simple` does not.
+- **Migration:** `newsfeeder db migrate --from sqlite --to postgres` (or the reverse) copies items, item_tickers, settings and history,
+  lists, members and history, source_health, tokens and audit, verifies row counts in one transaction and leaves the source untouched; a
+  non-empty target is refused unless `--replace-target`. The search index is rebuilt on import. Token secrets are copied as stored hashes.
+- **Tests:** the shared store, lists, tagging and API suites run on both backends; Postgres tests need `NEWSFEEDER_TEST_PG_DSN` (a local
+  server, throwaway schemas) and skip otherwise.
+
 ## Retention
 Keep 1 year in `news.db`, then archive older rows to Parquet. **Archive is not built.** Only the hook exists:
 `NewsStore.archive_before(cutoff)` raises `NotImplementedError`. The cut-off will be a user setting; no constant exists.

@@ -1,0 +1,5 @@
+# Extra pins for the optional PostgreSQL backend (pip install -r requirements.lock -r requirements-postgres.lock)
+psycopg==3.3.8
+psycopg-binary==3.3.8
+psycopg-pool==3.3.3
+typing_extensions==4.16.0

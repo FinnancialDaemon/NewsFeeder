@@ -11,10 +11,9 @@ T0 = datetime(2026, 11, 3, 12, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture
-def store(tmp_path):
-    s = NewsStore(tmp_path / "news.db", clock=FakeClock(T0))
-    yield s
-    s.close()
+def store(make_store, store_kind):
+    """Every test below runs on SQLite and, when NEWSFEEDER_TEST_PG_DSN is set, on PostgreSQL."""
+    return make_store(store_kind, FakeClock(T0))
 
 
 def add(s, n, pub=None, source="s1", **kw):
@@ -129,6 +128,7 @@ def test_search_and_fts_syntax_safe(store):
     assert [x["id"] for x in store.search("nvidia")] == [a]
     assert [x["id"] for x in store.search("revenue")] == [a]
     assert store.search('" OR * NEAR( ') == [] and store.search("") == []
+    assert store.search("rev") == [] and [x["id"] for x in store.search("NVIDIA EARNINGS")] == [a]       # whole words, case-insensitive
 
 
 def test_injected_instruction_is_returned_as_data(store):
@@ -158,3 +158,26 @@ def test_source_health(store):
 def test_archive_hook_not_built(store):
     with pytest.raises(NotImplementedError):
         store.archive_before(T0)
+
+
+def test_a_readonly_sqlite_store_creates_nothing_and_cannot_write(tmp_path):
+    """Migration opens its source read-only: an old-schema file gets no new tables, no WAL switch, no byte changed."""
+    import sqlite3
+    from newsfeeder.errors import ConfigError
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)")
+    con.commit()
+    con.close()
+    before = path.read_bytes()
+    s = NewsStore(path, readonly=True)
+    try:
+        assert s.db.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            s.db.execute("INSERT INTO items (title) VALUES ('x')")
+    finally:
+        s.close()
+    assert path.read_bytes() == before and sorted(p.name for p in tmp_path.glob("old.db*")) == ["old.db"]
+    with pytest.raises(ConfigError, match="no SQLite database"):
+        NewsStore(tmp_path / "missing.db", readonly=True)
+    assert not (tmp_path / "missing.db").exists()

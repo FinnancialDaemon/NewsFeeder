@@ -44,6 +44,13 @@ Options (also as env vars): `--home` / `NEWSFEEDER_HOME` (default `~/.newsfeeder
 `NEWSFEEDER_INSTANCE` (default `default`), `--port` / `NEWSFEEDER_PORT` (default 8701; 8801 for instance `live`).
 `python -m newsfeeder --instance paper --home DIR --port N` runs the daemon in the foreground.
 
+## Optional PostgreSQL backend
+
+SQLite (`news.db`) is the default and needs nothing. To use PostgreSQL instead (one backend per instance, never both):
+`./install.sh --with-postgres`, then `newsfeeder db use postgres --dsn-stdin` (connection string on stdin, kept in
+`<home>/secrets/`, mode 600, never printed) and optionally `newsfeeder db migrate --from sqlite --to postgres`.
+See `docs/feeds.md` and `docs/install.md`.
+
 ## Docs
 - `docs/install.md`: `install.sh` and `setup.sh` (flags, what each step does and never does, uninstall, MCP registration).
 - `docs/feeds.md`: design, decisions, status, plan.

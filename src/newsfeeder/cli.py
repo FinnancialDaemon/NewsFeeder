@@ -13,6 +13,7 @@
     crawl once                                       (every enabled source now; the daemon does this on a schedule)
     news [SYMBOL] [--window W | --since ISO] [--until ISO] [--source S] [--list NAME] [--market-wide] [--limit N]
     status
+    db status|use sqlite|postgres|test|prepare|migrate   (storage backend: SQLite default, optional PostgreSQL)
     tokens create NAME [--ttl 30d]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
 
 Mechanism vs politics: which sources run, how often, which domains may be fetched, which symbols are watched and the
@@ -31,12 +32,12 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from newsfeeder import config, daemon, lists, settings, sources as news_sources
+from newsfeeder import config, daemon, dbcmd, dbconfig, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError
 from newsfeeder.fetch import PLACEHOLDER_CONTACT, check_symbol, resolve_contact, valid_contact
-from newsfeeder.store import WINDOWS, NewsStore
+from newsfeeder.store import WINDOWS
 from newsfeeder.tagging import MIN_NAME_LEN
 
 ACTOR = "user:cli"
@@ -58,7 +59,9 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _tokens(args, instance, clock, out)
         if cmd == "mcp":
             return _mcp(args, instance)
-        store = NewsStore(instance.news_db, clock)
+        if cmd == "db":
+            return dbcmd.run(args, instance, clock, out)
+        store = dbconfig.open_store(instance, clock, writer=cmd == "crawl")
         try:
             if cmd == "sources":
                 return _sources(args, store, out)
@@ -82,6 +85,18 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
     except (NewsFeederError, ValueError) as e:
         out(f"error: {e}")
         return 1
+    except Exception as e:
+        if type(e).__module__.split(".")[0] not in ("psycopg", "psycopg_pool"):
+            raise
+        out(f"error: PostgreSQL: {dbconfig.scrub(str(e).strip(), _dsn_or_none(instance))}")
+        return 1
+
+
+def _dsn_or_none(instance):
+    try:
+        return dbconfig.resolve(instance).dsn
+    except NewsFeederError:
+        return None
 
 
 # ---- sources and domains (user politics, stored in news.db) ---------------------------------------------------
@@ -379,7 +394,7 @@ def _status(instance, store, out):
     enabled = sorted(s["name"] for s in sources if s.get("enabled"))
     counts = store.source_counts()
     health = {h["source"]: h for h in store.source_health()}
-    out(f"news.db: {sum(counts.values())} items; enabled sources: {', '.join(enabled) or 'none'}")
+    out(f"{'news.db' if store.kind == 'sqlite' else 'news (postgres)'}: {sum(counts.values())} items; enabled sources: {', '.join(enabled) or 'none'}")
     for name in sorted(set(counts) | set(health) | {s['name'] for s in sources}):
         h = health.get(name)
         state = "-" if h is None else ("ok" if h["ok"] else f"FAILING x{h['consecutive_failures']}")
@@ -458,7 +473,8 @@ def _mcp(args, instance):
 
 # ---- tokens ---------------------------------------------------------------------------------------------------
 def _tokens(args, instance, clock, out):
-    auth = AuthStore(instance.auth_db, clock)
+    store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
+    auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
@@ -491,6 +507,8 @@ def _tokens(args, instance, clock, out):
         return 0
     finally:
         auth.close()
+        if store is not None:
+            store.close()
 
 
 # ---- parser ---------------------------------------------------------------------------------------------------
@@ -570,6 +588,23 @@ def build_parser():
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")
     m.add_argument("--token-file", default=None, help="file holding one API token (default: <home>/secrets/mcp.token)")
     m.add_argument("--api-url", default=None, help="REST base URL (default: http://127.0.0.1:<instance port>)")
+    db = fs.add_parser("db", help="storage backend: SQLite (default) or PostgreSQL; status, switch, copy").add_subparsers(dest="db_cmd", required=True)
+    db.add_parser("status", help="the active backend and where the choice comes from (never the password)")
+    du = db.add_parser("use", help="switch backend; takes effect on the next daemon/API/MCP start")
+    du.add_argument("backend", choices=list(dbconfig.KINDS))
+    dsn = du.add_mutually_exclusive_group()
+    dsn.add_argument("--dsn-stdin", action="store_true", help="postgres: read the connection string from stdin and keep it in <home>/secrets (mode 600)")
+    dsn.add_argument("--dsn-file", help="postgres: copy the connection string from this file into <home>/secrets (mode 600)")
+    du.add_argument("--no-check", action="store_true", help="do not test the connection first")
+    dt = db.add_parser("test", help="connect to PostgreSQL and report; stores nothing")
+    dt.add_argument("--dsn-stdin", action="store_true", help="test the connection string on stdin instead of the configured one")
+    dp = db.add_parser("prepare", help="optional PostgreSQL setup, only what you ask for and the server permits")
+    dp.add_argument("--dsn-stdin", action="store_true")
+    dp.add_argument("--create-database", action="store_true", help="create the database named in the connection string if it is missing")
+    dm = db.add_parser("migrate", help="verified copy of all data to the other backend; the source stays untouched")
+    dm.add_argument("--from", dest="src", required=True, choices=list(dbconfig.KINDS))
+    dm.add_argument("--to", dest="dst", required=True, choices=list(dbconfig.KINDS))
+    dm.add_argument("--replace-target", action="store_true", help="the target may hold rows: empty its tables first")
     t = fs.add_parser("tokens", help="API tokens for the readers of the REST API")
     ts = t.add_subparsers(dest="tokens_cmd", required=True)
     tc = ts.add_parser("create", help="create a token (shown once)")

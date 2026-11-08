@@ -43,7 +43,7 @@ def inst_dir(tmp_path):
     """A copy of the install files with a stub python, so nothing real is installed."""
     d = tmp_path / "repo"
     d.mkdir()
-    for f in ("install.sh", "requirements.lock", "requirements-mcp.lock"):
+    for f in ("install.sh", "requirements.lock", "requirements-mcp.lock", "requirements-postgres.lock"):
         shutil.copy(ROOT / f, d / f)
     stub = tmp_path / "py312"
     stub.write_text(STUB_PY)
@@ -224,6 +224,7 @@ def test_setup_rejects_invalid_input_without_partial_change(home, flags, message
 @needs_nf
 def test_setup_interactive_via_stdin(home):
     answers = "\n".join([
+        "",                                 # storage backend: skipped (stays SQLite)
         "me@corp.com",                      # contact
         "bad host", "www.federalreserve.gov", "",          # domains (one invalid, re-asked)
         "fed_press:900", "",                # sources
@@ -247,3 +248,117 @@ def test_setup_interactive_empty_answers_change_nothing(home):
     assert r.returncode == 0, r.stdout + r.stderr
     s = settings_in_db(home)
     assert not any(k in s for k in ("news_sources", "news_allowed_domains", "news_watchlist", "contact"))
+
+
+# ---- the optional PostgreSQL backend ---------------------------------------------------------------------------
+def test_install_postgres_extra_is_opt_in(inst_dir):
+    d, stub, env, log = inst_dir
+    r = sh(d / "install.sh", "--python", str(stub), env=env)
+    assert r.returncode == 0 and "requirements-postgres.lock" not in log.read_text()
+    assert "--with-postgres" in r.stdout
+    shutil.rmtree(d / ".venv")
+    log.write_text("")
+    r = sh(d / "install.sh", "--python", str(stub), "--with-postgres", env=env)
+    calls = log.read_text()
+    assert r.returncode == 0 and "requirements-postgres.lock" in calls and "-e .[mcp,postgres]" in calls
+    assert "sudo" not in r.stdout and "--with-postgres" in sh(d / "install.sh", "-h").stdout
+
+
+def test_setup_help_lists_the_backend_options():
+    out = sh(ROOT / "setup.sh", "-h").stdout
+    for flag in ("--backend", "--pg-dsn-file", "--pg-create-database", "--db-migrate"):
+        assert flag in out
+    assert "--pg-timescaledb" not in out
+
+
+def _backend_file(home):
+    return home / "instances" / "t" / "backend.json"
+
+
+@needs_nf
+def test_setup_backend_sqlite_is_explicit_and_default_changes_nothing(home):
+    assert setup(home, "--non-interactive").returncode == 0
+    assert not _backend_file(home).exists()
+    r = setup(home, "--non-interactive", "--backend", "sqlite")
+    assert r.returncode == 0 and "backend: sqlite (from backend.json)" in r.stdout
+    assert setup(home, "--non-interactive", "--backend", "sqlite").returncode == 0
+
+
+@needs_nf
+@pytest.mark.parametrize("args,msg", [
+    (["--backend", "mysql"], "not valid"),
+    (["--backend", "sqlite", "--pg-create-database"], "need --backend postgres"),
+    (["--db-migrate"], "need --backend postgres"),
+    (["--backend", "postgres"], "needs --pg-dsn-file"),
+    (["--backend", "postgres", "--pg-dsn-file", "/nonexistent/x.dsn"], "not a file"),
+])
+def test_setup_backend_validation_changes_nothing(home, args, msg):
+    r = setup(home, "--non-interactive", "--watch", "NVDA", *args)
+    assert r.returncode == 2 and msg in r.stderr and "nothing was changed" in r.stderr
+    assert not (home / "instances").exists() and not (home / "secrets").exists()
+
+
+@needs_nf
+def test_setup_postgres_bad_shape_is_rejected_without_echoing_it(home, tmp_path):
+    f = tmp_path / "x.dsn"
+    f.write_text("hunter2-not-a-dsn\n")
+    r = setup(home, "--non-interactive", "--backend", "postgres", "--pg-dsn-file", str(f))
+    assert r.returncode == 2 and "hunter2" not in r.stdout + r.stderr
+
+
+@needs_nf
+def test_setup_postgres_unreachable_stops_before_changing_anything(home, tmp_path):
+    pytest.importorskip("psycopg")
+    f = tmp_path / "x.dsn"
+    f.write_text("postgresql://u:hunter2@127.0.0.1:1/db?connect_timeout=2\n")
+    r = setup(home, "--non-interactive", "--backend", "postgres", "--pg-dsn-file", str(f), "--watch", "NVDA")
+    assert r.returncode == 1 and "cannot use that PostgreSQL connection" in r.stderr
+    assert "hunter2" not in r.stdout + r.stderr
+    assert not _backend_file(home).exists()
+    assert not list((home / "secrets").glob("*.dsn")) if (home / "secrets").exists() else True
+    assert "news_watchlist" not in settings_in_db(home)
+
+
+@needs_nf
+def test_setup_interactive_postgres_answer_without_a_dsn_skips(home):
+    r = setup(home, stdin="postgres\n" + "\n" * 20)
+    assert r.returncode == 0 and "left as it is" in r.stdout and not _backend_file(home).exists()
+
+
+@needs_nf
+def test_setup_interactive_postgres_password_is_never_printed(home):
+    pytest.importorskip("psycopg")
+    dsn = "postgresql://u:hunter2@127.0.0.1:1/db?connect_timeout=2"
+    r = setup(home, stdin=f"postgres\n{dsn}\nn\nn\n" + "\n" * 20)
+    assert r.returncode == 1 and "hunter2" not in r.stdout + r.stderr
+
+
+@needs_nf
+def test_setup_postgres_full_flow(home, tmp_path):
+    """Against a real local PostgreSQL (NEWSFEEDER_TEST_PG_DSN): choose, test, switch, migrate, re-run."""
+    dsn = os.environ.get("NEWSFEEDER_TEST_PG_DSN", "").strip()
+    if not dsn:
+        pytest.skip("set NEWSFEEDER_TEST_PG_DSN to a local PostgreSQL")
+    psycopg = pytest.importorskip("psycopg")
+    inst = f"nfs{os.getpid()}"
+    f = tmp_path / "pg.dsn"
+    f.write_text(dsn + "\n")
+    base = ("--non-interactive", "--instance", inst, "--backend", "postgres", "--pg-dsn-file", str(f))
+
+    def run(*a):
+        e = {"NEWSFEEDER_BIN": str(NF_BIN), "HOME": str(home.parent)}
+        return sh(ROOT / "setup.sh", "--home", str(home), *a, env=e)
+    try:
+        assert run("--non-interactive", "--instance", inst, "--watch", "NVDA").returncode == 0
+        r = run(*base, "--db-migrate")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "backend: postgres (from backend.json)" in r.stdout and "count verified" in r.stdout
+        assert stat.S_IMODE((home / "secrets" / f"postgres-{inst}.dsn").stat().st_mode) == 0o600
+        out = subprocess.run([str(NF_BIN), "--home", str(home), "--instance", inst, "watch", "list"],
+                             env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True).stdout
+        assert "NVDA" in out
+        assert run(*base).returncode == 0
+        assert run("--non-interactive", "--instance", inst, "--backend", "sqlite").returncode == 0
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(f"DROP SCHEMA IF EXISTS newsfeeder_{inst} CASCADE")

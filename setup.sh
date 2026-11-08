@@ -14,6 +14,12 @@ Usage: ./setup.sh [options]
   --home DIR              data directory (default: the program's own: NEWSFEEDER_HOME or ~/.newsfeeder)
   --instance NAME         data set name (default: the program's own)
   --non-interactive       ask nothing; do only what the flags below say (no flag = no change)
+  --backend sqlite|postgres   storage backend (SQLite is the default if you never choose; PostgreSQL needs
+                          ./install.sh --with-postgres). Done first: settings are stored in the active backend
+  --pg-dsn-file PATH      postgres: file holding the connection string (one line; copied to <home>/secrets, mode 600;
+                          never printed). Without it the saved one is used, or the wizard asks (hidden input)
+  --pg-create-database    postgres: create the database named in the connection string if it is missing
+  --db-migrate            postgres: copy the existing SQLite data into PostgreSQL (verified; SQLite is kept)
   --contact EMAIL         your e-mail, sent to SEC in the User-Agent
   --allow-domain HOST     allow the crawler to fetch HOST (repeatable)
   --enable-source NAME:SECONDS   enable a source with your interval (repeatable; see: newsfeeder sources list)
@@ -31,6 +37,7 @@ USAGE
 
 HOME_ARG=""; INSTANCE_ARG=""; NONINT=0; CONTACT=""; TOKEN_FILE=""; CREATE_TOKEN=0; TOKEN_NAME="mcp"
 START=0; CRAWL=0; REG=0; REG_RUN=0
+BACKEND=""; PG_DSN_FILE=""; PG_DSN=""; PG_CREATE=0; PG_MIGRATE=0
 DOMAINS=(); SOURCES=(); WATCH=()
 
 need() { [ $# -ge 2 ] || { echo "error: $1 needs a value" >&2; exit 2; }; }
@@ -39,6 +46,10 @@ while [ $# -gt 0 ]; do
     --home) need "$@"; HOME_ARG="$2"; shift ;;
     --instance) need "$@"; INSTANCE_ARG="$2"; shift ;;
     --non-interactive) NONINT=1 ;;
+    --backend) need "$@"; BACKEND="$2"; shift ;;
+    --pg-dsn-file) need "$@"; PG_DSN_FILE="$2"; shift ;;
+    --pg-create-database) PG_CREATE=1 ;;
+    --db-migrate) PG_MIGRATE=1 ;;
     --contact) need "$@"; CONTACT="$2"; shift ;;
     --allow-domain) need "$@"; DOMAINS+=("$2"); shift ;;
     --enable-source) need "$@"; SOURCES+=("$2"); shift ;;
@@ -72,6 +83,8 @@ if [ -n "$HOME_ARG" ]; then HOME_DIR="$(abs "$HOME_ARG")"
 elif [ -n "${NEWSFEEDER_HOME:-}" ]; then HOME_DIR="$(abs "$NEWSFEEDER_HOME")"
 else HOME_DIR="$HOME/.newsfeeder"; fi
 DEFAULT_TOKEN_PATH="$HOME_DIR/secrets/$TOKEN_NAME.token"
+INST="${INSTANCE_ARG:-${NEWSFEEDER_INSTANCE:-default}}"
+SAVED_DSN="$HOME_DIR/secrets/postgres-$INST.dsn"
 
 # ---- validation (before any change) ------------------------------------------------------------------------
 EMAIL_RE='^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
@@ -120,12 +133,33 @@ ask_list() {   # ask_list ARRAYNAME CHECKFN PROMPT : one entry per line, empty l
     if "$check" "$ANSWER"; then eval "$arr+=(\"\$ANSWER\")"; fi
   done
 }
+ask_secret() {   # like ask, but the typed text is not echoed (a connection string holds a password)
+  ANSWER=""
+  printf '%s ' "$1" >&2
+  if [ -t 0 ]; then read -rs ANSWER || true; else IFS= read -r ANSWER || true; fi
+  echo >&2
+  ANSWER="${ANSWER#"${ANSWER%%[![:space:]]*}"}"; ANSWER="${ANSWER%"${ANSWER##*[![:space:]]}"}"
+}
 yes_no() { ask "$1 [y/N]:"; [[ "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]; }
 
 if [ "$NONINT" = 0 ]; then
   echo "NewsFeeder setup. Nothing is a default: an empty answer skips a step. Re-run any time."
   echo "(data home: $HOME_DIR; instance: ${INSTANCE_ARG:-default})"
   echo
+  if [ -z "$BACKEND" ]; then
+    ask "Storage backend: 'sqlite' (the default when you choose nothing) or 'postgres' (needs ./install.sh --with-postgres) (empty = skip):"
+    BACKEND="$(printf '%s' "$ANSWER" | tr '[:upper:]' '[:lower:]')"
+    if [ "$BACKEND" = "postgres" ] || [ "$BACKEND" = "postgresql" ]; then
+      BACKEND=postgres
+      ask_secret "PostgreSQL connection string, postgresql://USER:PASSWORD@HOST:5432/DBNAME (input hidden; empty = use the saved one, or skip):"
+      PG_DSN="$ANSWER"
+      if [ -n "$PG_DSN" ] || [ -e "$SAVED_DSN" ]; then
+        yes_no "Create the database if it is missing? Needs a role that may" && PG_CREATE=1
+        yes_no "Copy the data now in SQLite into PostgreSQL? Verified, SQLite is kept" && PG_MIGRATE=1
+      fi
+    fi
+    echo
+  fi
   if [ -z "$CONTACT" ]; then
     echo "SEC refuses clients without a contact address. It is sent in the User-Agent."
     while :; do
@@ -161,6 +195,28 @@ fi
 
 # validate everything given by flags or answers; any error aborts before the first change
 BAD=0
+case "$BACKEND" in
+  ""|sqlite|postgres) ;;
+  postgresql) BACKEND=postgres ;;
+  *) echo "error: backend '$BACKEND' is not valid (sqlite or postgres)" >&2; BAD=1 ;;
+esac
+if [ "$BACKEND" != "postgres" ] && { [ -n "$PG_DSN_FILE" ] || [ "$PG_CREATE" = 1 ] || [ "$PG_MIGRATE" = 1 ]; }; then
+  echo "error: the --pg-* and --db-migrate options need --backend postgres" >&2; BAD=1
+fi
+if [ "$BACKEND" = "postgres" ] && [ "$BAD" = 0 ]; then
+  if [ -n "$PG_DSN_FILE" ]; then
+    PG_DSN_FILE="$(abs "$PG_DSN_FILE")"
+    if [ -f "$PG_DSN_FILE" ]; then PG_DSN="$(head -n1 "$PG_DSN_FILE" | tr -d '\r')"
+    else echo "error: --pg-dsn-file: $PG_DSN_FILE is not a file" >&2; BAD=1; fi
+  fi
+  if [ -z "$PG_DSN" ] && [ ! -e "$SAVED_DSN" ] && [ "$BAD" = 0 ]; then
+    if [ "$NONINT" = 0 ]; then echo "no connection string given: the storage backend is left as it is."; BACKEND=""; PG_CREATE=0; PG_MIGRATE=0
+    else echo "error: --backend postgres needs --pg-dsn-file (or a saved $SAVED_DSN)" >&2; BAD=1; fi
+  fi
+  if [ -n "$PG_DSN" ] && ! [[ "$PG_DSN" =~ ^postgres(ql)?:// || "$PG_DSN" =~ [a-z]+= ]]; then
+    echo "error: the PostgreSQL connection string must be a postgresql:// URL or host=... dbname=... pairs (it is not shown here)" >&2; BAD=1
+  fi
+fi
 [ -n "$CONTACT" ] && { check_contact "$CONTACT" || BAD=1; }
 for ((i=0; i<${#DOMAINS[@]}; i++)); do DOMAINS[$i]="$(printf '%s' "${DOMAINS[$i]}" | tr '[:upper:]' '[:lower:]')"; done
 for d in ${DOMAINS[@]+"${DOMAINS[@]}"}; do check_host "$d" || BAD=1; done
@@ -180,6 +236,22 @@ if [ "$BAD" = 1 ]; then echo "setup stopped: nothing was changed." >&2; exit 2; 
 # ---- apply -------------------------------------------------------------------------------------------------
 RC=0
 step() { echo "-> newsfeeder $*"; }
+if [ "$BACKEND" = "sqlite" ]; then
+  step db use sqlite; nf db use sqlite
+elif [ "$BACKEND" = "postgres" ]; then
+  echo "-> storage backend: postgres (the connection string is passed on stdin and not shown)"
+  dsn_in() { if [ -n "$PG_DSN" ]; then printf '%s\n' "$PG_DSN"; else head -n1 "$SAVED_DSN"; fi; }
+  if [ "$PG_CREATE" = 1 ]; then
+    dsn_in | nf db prepare --dsn-stdin --create-database || { echo "error: PostgreSQL preparation failed (see above); nothing else was changed" >&2; exit 1; }
+  fi
+  dsn_in | nf db test --dsn-stdin || { echo "error: cannot use that PostgreSQL connection; nothing else was changed" >&2; exit 1; }
+  if [ -n "$PG_DSN" ]; then dsn_in | nf db use postgres --dsn-stdin; else nf db use postgres; fi
+  if [ "$PG_MIGRATE" = 1 ]; then
+    if [ -e "$HOME_DIR/instances/$INST/news.db" ]; then
+      nf db migrate --from sqlite --to postgres || { echo "error: migration failed or the target is not empty (nothing was lost; SQLite is untouched)" >&2; exit 1; }
+    else echo "no SQLite data to copy ($HOME_DIR/instances/$INST/news.db does not exist)"; fi
+  fi
+fi
 [ -n "$CONTACT" ] && { step contact set "$CONTACT"; nf contact set "$CONTACT"; }
 for d in ${DOMAINS[@]+"${DOMAINS[@]}"}; do step domains allow "$d"; nf domains allow "$d"; done
 for s in ${SOURCES[@]+"${SOURCES[@]}"}; do step sources enable "${s%%:*}" --interval "${s#*:}"; nf sources enable "${s%%:*}" --interval "${s#*:}"; done
@@ -208,6 +280,7 @@ if [ "$CRAWL" = 1 ]; then step crawl once; nf crawl once || { echo "crawl once d
 # ---- summary and next commands -----------------------------------------------------------------------------
 echo
 echo "== status =="
+nf db status || true
 nf status || RC=1
 echo
 
