@@ -25,7 +25,7 @@ other projects:
 
 ## Standalone decisions (2026-11-04)
 - **No dependency on the trading system.** newsfeeder imports nothing from `trading` (a test enforces it) and calls
-  no other component. It has its own small token store (`newsfeeder-auth.db`), clock and errors.
+  no other component (one exception, the default-off generic event sink below). It has its own small token store (`newsfeeder-auth.db`), clock and errors.
 - **Settings live in `news.db`** (tables `settings` and `settings_history`), not in the trading system's `ledger.db`.
   This is an exception to the trading project's "state in ledger.db" rule and the reason for it: the daemon must run
   without the trading engine's database. They are still user state, never constants in code.
@@ -74,6 +74,33 @@ Tables (UTC timestamps, source time zone kept):
   non-empty target is refused unless `--replace-target`. The search index is rebuilt on import. Token secrets are copied as stored hashes.
 - **Tests:** the shared store, lists, tagging and API suites run on both backends; Postgres tests need `NEWSFEEDER_TEST_PG_DSN` (a local
   server, throwaway schemas) and skip otherwise.
+
+## Event sink and outbox (built 2026-11-10; step 6 of EventHub's build order, NewsFeeder half: `sink.py`)
+A generic way to say "something new happened" to one local receiver. NewsFeeder knows no receiver by name and imports none; the receiver
+contract is `POST <url>/events` with `{"events": [fact, ...]}` (at most 100) and a bearer token (200 = stored or already known), `GET <url>/health`.
+- **Settings, CLI only, default OFF:** `newsfeeder sink set --url U --token-file P`, `sink off [--discard]`, `sink status` (no secrets),
+  `sink test` (one health request; no token sent, nothing published). Stored in `news.db` as `sink.url` and `sink.token_file` (a path, not a secret).
+  The URL is plain http, loopback only (127.0.0.0/8, `::1`, `localhost`), explicit port, short path (the API base, e.g. `/v1`), no user info/query/fragment;
+  it is validated again at every send. The token file must be a regular file, mode 600; its content is read at send time and never stored, printed,
+  logged or put in an error (errors and `last error` use a fixed vocabulary: `unreachable`, `timeout`, `http_503`, `refused_422`, `token_unreadable`, `bad_url`).
+  No proxy, no redirects. Same CLI and rules as DataFeeder's sink.
+- **Outbox** (`outbox`, `outbox_state` in the same store, SQLite and PostgreSQL, copied by `db migrate`): the facts of an item join the transaction that stores
+  the item and its ticker tags (`add_item(..., tags=)`), the `source_stale` fact joins the `source_health` write. Nothing is queued while the sink is off;
+  items stored before it was set are not back-filled. A fact for a duplicate item is never queued twice (`UNIQUE (kind, subject, ref)`).
+- **Facts** (keys exactly as the receiver's registry declares them; every string at most 512, no control characters; ids, times, URLs, symbols only):
+  `news_item` {item_id, source, url, time_estimated} with `ref` = item id, `event_time` = published time else fetch time (`time_estimated` says which);
+  `filing` {accession, form, url} with `ref` = accession, for items of the `sec_edgar` adapter whose accession (from the filing URL) and form (the feed's
+  category term, strict pattern) are both present; a filing item publishes `filing` instead of `news_item`; without an accession it falls back to `news_item`;
+  `source_stale` {provider, last_ok} with subject = the source name, once when a source goes from working (or never seen) to failing, `ref` = `<source>@<last_ok>`.
+  An url longer than 512 characters is sent as `""` (the item id still names it), never truncated. **Never** a title, body, summary or health detail: outside text stays here.
+- **Subject** = the tagged ticker. Tickers are hints from rules, not facts: an item with several tickers publishes one fact per distinct ticker (same `ref`,
+  different subject), one with none publishes a single fact with an empty subject (the receiver's watch filter will count it unwatched). The receiver, not this
+  feeder, decides what is watched; the feeder never looks at a watch list.
+- **Drain** (a daemon thread, idle when off): oldest first, batches of at most 100, deleted only after a 2xx; network error, 401, 429, 5xx keep the rows and back off
+  1 s doubling to 300 s (jitter). A 400/403/413/422 on a batch is bisected to the single fact the receiver refuses; that fact is deleted and counted as `rejected`
+  (so a disabled kind or a wrongly bound token drops facts visibly rather than blocking the rest). HTTP happens outside the store lock, with a 5 s timeout.
+- **Bound:** the outbox holds at most 10,000 rows; beyond the cap new facts are dropped (the newest; older ones are kept) and counted in `dropped`, visible in `sink status`.
+  The items themselves are never affected.
 
 ## Retention
 Keep 1 year in `news.db`, then archive older rows to Parquet. **Archive is not built.** Only the hook exists:
@@ -148,6 +175,7 @@ Verified live and ingested without errors, every item with a time: `fed_monetary
 - FinBERT and any Reader: out of scope for this project (the analyst's business).
 
 ## Not done / not verified
+- Event sink: tested against a fake loopback receiver and one run against the real EventHub daemon (temp home, free port); the PostgreSQL outbox test needs `NEWSFEEDER_TEST_PG_DSN` and was not run; not run under load or for days; `sink test` does not prove the token (it sends none).
 - No real network was exercised after the move; sources were verified live on 2026-11-04 before it (see above).
 - The Fed and Treasury RSS URLs, the Yahoo URL and the Finnhub response shape are tested against fixtures only, apart from the live check above.
 - Minting a token and reading the API from another process was exercised locally (`newsfeeder start`, `tokens create`, `curl`), not from a real consumer.

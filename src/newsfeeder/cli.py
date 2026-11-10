@@ -12,6 +12,7 @@
     contact show|set EMAIL                           (sent to SEC in the User-Agent)
     crawl once                                       (every enabled source now; the daemon does this on a schedule)
     news [SYMBOL] [--window W | --since ISO] [--until ISO] [--source S] [--list NAME] [--market-wide] [--limit N]
+    sink set --url URL --token-file PATH|off [--discard]|status|test   (event sink, default off)
     status
     db status|use sqlite|postgres|test|prepare|migrate   (storage backend: SQLite default, optional PostgreSQL)
     tokens create NAME [--ttl 30d]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
@@ -32,7 +33,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from newsfeeder import config, daemon, dbcmd, dbconfig, lists, settings, sources as news_sources
+from newsfeeder import config, daemon, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError
@@ -75,6 +76,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _lists(args, store, out)
             if cmd == "contact":
                 return _contact(args, store, out)
+            if cmd == "sink":
+                return _sink(args, store, out)
             if cmd == "crawl":
                 return _crawl(store, clock, fetcher, out)
             if cmd == "news":
@@ -406,6 +409,45 @@ def _status(instance, store, out):
     return 0
 
 
+# ---- event sink -------------------------------------------------------------------------------------------------
+def _sink(args, store, out):
+    """The generic event sink (sink.py): two settings and a local outbox; default off. Nothing here prints the token."""
+    cmd = args.sink_cmd
+    cfg = store.sink_config()
+    if cmd == "set":
+        url = event_sink.check_url(args.url)
+        path = str(Path(args.token_file).expanduser().absolute())
+        event_sink.read_token(path)                    # refuses a missing, shared or malformed file; content never shown
+        a = store.set_setting(event_sink.URL_KEY, url, actor=ACTOR, reason="sink set")
+        b = store.set_setting(event_sink.TOKEN_FILE_KEY, path, actor=ACTOR, reason="sink set")
+        out(f"event sink on: {url} (token file {path}); facts are queued from now on (older items are not back-filled)"
+            if a or b else "event sink unchanged")
+        return 0
+    if cmd == "off":
+        store.set_setting(event_sink.URL_KEY, None, actor=ACTOR, reason="sink off")
+        store.set_setting(event_sink.TOKEN_FILE_KEY, None, actor=ACTOR, reason="sink off")
+        left = store.outbox_clear() if args.discard else store.outbox_status()["pending"]
+        out(f"event sink off; {left} queued fact(s) " + ("discarded" if args.discard else "kept (not sent while off; --discard drops them)"))
+        return 0
+    if cmd == "test":
+        if cfg is None:
+            out("event sink is off (newsfeeder sink set --url URL --token-file PATH)")
+            return 1
+        ok, text = event_sink.probe(cfg)
+        out(f"event sink test: {'ok' if ok else 'FAILED'} ({text}); one health request, no event sent, token not used")
+        return 0 if ok else 1
+    st = store.outbox_status()
+    counts = f"{st['pending']} queued, {st['dropped']} dropped (cap {st['cap']}), {st['rejected']} rejected"
+    if cfg is None:
+        out(f"event sink: off ({counts})")
+        return 0
+    out(f"event sink: on, {cfg['url']}")
+    out(f"  token file: {cfg['token_file']} ({event_sink.token_file_state(cfg['token_file'])})")
+    out(f"  outbox: {counts}, {st['delivered']} delivered, oldest {st['oldest'] or '-'}")
+    out(f"  last ok: {st['last_ok_at'] or '-'}; last error: {st['last_error'] or '-'}")
+    return 0
+
+
 # ---- daemon control -------------------------------------------------------------------------------------------
 def _health(port) -> bool:
     try:
@@ -584,6 +626,15 @@ def build_parser():
     n.add_argument("--list", help="only items tagged with a current member of this list")
     n.add_argument("--market-wide", action="store_true", help="only items with no ticker (Fed, Treasury, SEC, ECB, ...)")
     n.add_argument("--limit", type=int, default=20)
+    sk = fs.add_parser("sink", help="event sink: publish facts (ids, times, URLs, symbols) to one loopback URL; default off")
+    sks = sk.add_subparsers(dest="sink_cmd", required=True)
+    ske = sks.add_parser("set", help="turn the sink on (validated first; the token file is read at send time, never stored)")
+    ske.add_argument("--url", required=True, help="http://127.0.0.1:PORT/v1 (loopback IP only)")
+    ske.add_argument("--token-file", required=True, help="file holding one token (mode 600)")
+    skf = sks.add_parser("off", help="turn the sink off: nothing queued or sent")
+    skf.add_argument("--discard", action="store_true", help="also delete the facts still queued")
+    sks.add_parser("status", help="settings and outbox counters (no secrets)")
+    sks.add_parser("test", help="check the receiver and the token without publishing anything")
     fs.add_parser("status", help="item counts, source health, daemon state")
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")
     m.add_argument("--token-file", default=None, help="file holding one API token (default: <home>/secrets/mcp.token)")

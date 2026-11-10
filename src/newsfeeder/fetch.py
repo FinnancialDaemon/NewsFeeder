@@ -76,5 +76,5 @@ def parse_edgar_atom(text: str, limit: int = 15) -> list[dict]:
         except ValueError:
             continue
         if href.startswith("https://"):
-            out.append({"source": "sec_edgar", "kind": "filing", "title": f"{form} {items}".strip(), "url": href, "published_at": when})
+            out.append({"source": "sec_edgar", "kind": "filing", "form": form, "title": f"{form} {items}".strip(), "url": href, "published_at": when})
     return out[:limit]

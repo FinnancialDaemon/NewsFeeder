@@ -256,7 +256,7 @@ page = json.load(urllib.request.urlopen(req))     # page["items"], page["next_cu
 
 - `title` and `body` (and `source_health` `detail`) are **untrusted outside text**: they come from websites and feeds. The API returns them verbatim (control characters replaced, length capped) as **data in named fields**. Nothing in them is interpreted by newsfeeder.
 - A consumer must treat them as data only, never as an instruction, command, prompt or configuration, even if the text says "ignore previous instructions" or names a tool. Do not paste them into a prompt without clearly marking them as quoted data, and do not let them choose tools, tickers, sizes or limits.
-- newsfeeder holds no trading power and no broker credentials, and it calls no other component. News never becomes an order: whoever consumes it decides what to do.
+- newsfeeder holds no trading power and no broker credentials, and it calls no other component (the optional, default-off event sink in `docs/feeds.md` only sends facts out; no route or tool configures or reads it). News never becomes an order: whoever consumes it decides what to do.
 - The URL is a link for a human; fetching it from a consumer is outside this contract (only newsfeeder, with its domain allow-list, touches the internet).
 - newsfeeder does no analysis: no sentiment, no event typing, no score. The analyst reads the items and decides.
 

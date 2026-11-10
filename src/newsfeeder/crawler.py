@@ -117,13 +117,14 @@ class Crawler:
             self._validators.pop(key, None)
 
     def _store(self, it: RawItem, watch: dict, rep: SourceReport) -> None:
+        # item, tags and (when a sink is set) its outbox facts are one transaction: no item without tags or facts
         item_id, created = self.store.add_item(source=it.source, url=it.url, title=it.title, body=it.body, published_at=it.published_at,
-                                               published_tz=it.published_tz, fetched_at=self.clock.now(), lang=it.lang)
+                                               published_tz=it.published_tz, fetched_at=self.clock.now(), lang=it.lang,
+                                               tags=tag_item(it.title, it.body, it.tickers, watch), filing=it.filing)
         if not created:
             rep.duplicate += 1
             return
         rep.new += 1
-        self.store.add_tickers(item_id, tag_item(it.title, it.body, it.tickers, watch))
 
     def _finish(self, cfg: SourceConfig, rep: SourceReport, now) -> None:
         succeeded = rep.new + rep.duplicate + rep.not_modified > 0 or (rep.requests > 0 and not rep.errors)

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from newsfeeder import sink
 from newsfeeder.errors import FeedError
 from newsfeeder.fetch import (EDGAR, MAX_BYTES, NO_FILINGS, RETRIES, RETRY_STATUS, _iso, check_symbol, parse_edgar_atom,
                               user_agent)
@@ -47,6 +48,7 @@ class RawItem:
     published_tz: str | None
     tickers: list[str] = field(default_factory=list)   # source metadata tickers (method source_meta)
     lang: str | None = None
+    filing: dict | None = None     # {accession, form} from structured fields (SEC feed only); never from the title
 
 
 @dataclass
@@ -158,7 +160,7 @@ class SecEdgarAdapter(Adapter):
         except ET.ParseError as e:
             raise FeedError(f"{source}: {request.symbol}: no filings feed") from e
         return [RawItem(source, r["url"], clean_text(f"{request.symbol} {r['title']}", MAX_TITLE), "", _dt(r["published_at"]),
-                        "UTC", [request.symbol]) for r in rows]
+                        "UTC", [request.symbol], filing=sink.filing_meta(r["url"], r.get("form"))) for r in rows]
 
 
 class FinnhubAdapter(Adapter):

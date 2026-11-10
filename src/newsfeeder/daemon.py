@@ -16,6 +16,7 @@ from newsfeeder.clock import SystemClock
 from newsfeeder.crawler import Crawler
 from newsfeeder.errors import ConfigError, NewsFeederError
 from newsfeeder.fetch import resolve_contact
+from newsfeeder.sink import Drainer
 from newsfeeder import dbconfig
 
 SEC_HOST = "www.sec.gov"
@@ -95,7 +96,7 @@ def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None):
         stop.wait(poll_s)
 
 
-def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None, clock=None, poll_s=TICK_POLL_S,
+def run(instance, out=None, *, port=None, fetcher=None, sink_opener=None, stop=None, on_ready=None, clock=None, poll_s=TICK_POLL_S,
         handle_signals=True) -> int:
     """Run the daemon in the foreground until `stop` is set or SIGTERM/SIGINT. Returns the exit code.
 
@@ -124,9 +125,11 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     cfg = StoreSettings(store, finnhub_key_reader(instance), fetcher)
     lost = threading.Event()
     crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out, lost), name="crawler", daemon=True)
+    drain = threading.Thread(target=Drainer(store, opener=sink_opener).run, args=(stop, out), name="sink-drain", daemon=True)
     serving = threading.Thread(target=server.serve_forever, name="newsfeeder-api", daemon=True)
     bound = server.server_address[1]
     crawler.start()
+    drain.start()            # idle while no event sink is set (the default)
     serving.start()
     out(f"newsfeeder up on 127.0.0.1:{bound} (instance {instance.name})")
     if on_ready:
@@ -135,6 +138,7 @@ def run(instance, out=None, *, port=None, fetcher=None, stop=None, on_ready=None
     server.shutdown()
     server.server_close()
     crawler.join(timeout=30)
+    drain.join(timeout=10)
     serving.join(timeout=5)
     store.close()
     out("newsfeeder stopped")

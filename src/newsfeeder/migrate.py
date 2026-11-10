@@ -23,6 +23,8 @@ NEWS = {
     "source_health": (("source", "ok", "detail", "at", "last_ok_at", "consecutive_failures"), "source"),
     "lists": (("name", "description", "created_at"), "name"),
     "list_members": (("id", "list", "symbol", "added_at", "removed_at"), "id"),
+    "outbox": (("id", "kind", "subject", "ref", "event_time", "payload", "created_at"), "id"),
+    "outbox_state": (("key", "value"), "key"),
     "lists_history": (("id", "at", "actor", "reason", "subject", "old_value", "new_value"), "id"),
 }
 AUTH = {

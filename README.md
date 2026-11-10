@@ -10,7 +10,7 @@ prices. The planned layout is three separate projects:
 - **[DataFeeder](https://github.com/FinnancialDaemon/DataFeeder)**: daily bars and quotes in, REST out (port 8703).
 - **The agentic analyst**: reads both over REST and determines the score.
 
-NewsFeeder imports nothing from the trading system (a test enforces it) and calls no other component.
+NewsFeeder imports nothing from the trading system (a test enforces it) and calls no other component, except the optional generic event sink (off by default: `newsfeeder sink set --url URL --token-file PATH`, see `docs/feeds.md`).
 
 ## Install and run
 

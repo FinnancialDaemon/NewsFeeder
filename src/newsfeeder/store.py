@@ -19,7 +19,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from newsfeeder import settings
+from newsfeeder import settings, sink
 from newsfeeder.clock import Clock, SystemClock
 from newsfeeder.errors import ConfigError
 
@@ -70,13 +70,19 @@ CREATE TABLE IF NOT EXISTS source_health (
     source TEXT PRIMARY KEY, ok INTEGER NOT NULL, detail TEXT, at TEXT NOT NULL,
     last_ok_at TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0
 );
+-- Facts waiting to be delivered to the event sink (sink.py). Written in the transaction of the item they describe.
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, subject TEXT NOT NULL, ref TEXT NOT NULL,
+    event_time TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (kind, subject, ref)
+);
+CREATE TABLE IF NOT EXISTS outbox_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS items_published ON items (published_at);
 CREATE INDEX IF NOT EXISTS items_sort ON items (sort_at, id);
 CREATE INDEX IF NOT EXISTS items_source_time ON items (source, published_at);
 CREATE INDEX IF NOT EXISTS items_title_source ON items (title, source, published_at);
 CREATE INDEX IF NOT EXISTS item_tickers_ticker ON item_tickers (ticker, item_id);
 """
-TABLES = ("items", "item_tickers", "settings", "settings_history", "lists", "list_members", "lists_history", "source_health")
+TABLES = ("items", "item_tickers", "settings", "settings_history", "lists", "list_members", "lists_history", "source_health", "outbox", "outbox_state")
 METHODS = ("source_meta", "watchlist_match", "reader", "manual")
 WINDOWS = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "1d": timedelta(days=1),
            "1w": timedelta(weeks=1), "1mo": timedelta(days=30), "1y": timedelta(days=365)}
@@ -116,6 +122,10 @@ def normalise_url(url: str) -> str:
         path = path.rstrip("/") or "/"
     query = urlencode(sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not _TRACKING.match(k)))
     return urlunsplit((scheme, host, path, query, ""))
+
+
+def _parse_any(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
 def _clean(text, limit):
@@ -196,9 +206,11 @@ class NewsStore:
     normalise_url = staticmethod(normalise_url)
 
     # writes -------------------------------------------------------------------------------------------------
-    def add_item(self, *, source, url, title, body, published_at, published_tz, fetched_at, lang=None) -> tuple[int, bool]:
+    def add_item(self, *, source, url, title, body, published_at, published_tz, fetched_at, lang=None,
+                 tags=None, filing=None) -> tuple[int, bool]:
         """Store one item; (id, created). A repeat of a normalised URL, or of title+source+published time, returns
-        the existing id with created False."""
+        the existing id with created False. `tags` ([(ticker, method, confidence)]) are stored in the same transaction as the
+        item; with an event sink configured the item's facts join that transaction too (`filing`: {accession, form})."""
         nurl = normalise_url(url)
         title, body = _clean(title, TITLE_MAX).strip(), _clean(body, BODY_MAX)
         pub = _input_time(published_at) if published_at is not None else None
@@ -213,6 +225,10 @@ class NewsStore:
             raw_hash = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()
             with self.db:
                 item_id = self._insert_item((source, nurl, title, body, pub, published_tz, fetched, pub or fetched, raw_hash, lang))
+                if tags is not None:
+                    self._tag_rows(item_id, self._norm_tags(item_id, tags))
+                if self.sink_config() is not None:
+                    self._enqueue(sink.item_facts(item_id, source, nurl, _parse_any(pub or fetched), pub is None, tags, filing))
             return item_id, True
 
     def _insert_item(self, values) -> int:
@@ -224,20 +240,100 @@ class NewsStore:
         self.db.execute("INSERT INTO items_fts (rowid, title, body) VALUES (?,?,?)", (item_id, values[2], values[3]))
         return item_id
 
-    def add_tickers(self, item_id: int, tags) -> None:
-        """tags: [(ticker or None, method, confidence)]. A repeat of the same (ticker, method) is ignored."""
+    def _norm_tags(self, item_id, tags):
         rows = []
         for ticker, method, confidence in tags:
             if method not in METHODS:
                 raise ValueError(f"unknown tag method {method!r}")
             rows.append((item_id, ticker.upper() if ticker else None, method, float(confidence)))
+        return rows
+
+    def _tag_rows(self, item_id, rows):
+        """Insert tag rows (inside the caller's transaction); a repeat of the same (ticker, method) is ignored."""
+        for r in rows:
+            exists = self.db.execute(f"SELECT 1 FROM item_tickers WHERE item_id=? AND ticker {self._IS} ? AND method=?",
+                                     r[:3]).fetchone()
+            if not exists:
+                self.db.execute("INSERT INTO item_tickers (item_id, ticker, method, confidence) VALUES (?,?,?,?)", r)
+        self.db.execute("UPDATE items SET status='tagged' WHERE id=? AND status='new'", (item_id,))
+
+    def add_tickers(self, item_id: int, tags) -> None:
+        """tags: [(ticker or None, method, confidence)]. A repeat of the same (ticker, method) is ignored."""
+        rows = self._norm_tags(item_id, tags)
         with self._lock, self.db:
-            for r in rows:
-                exists = self.db.execute(f"SELECT 1 FROM item_tickers WHERE item_id=? AND ticker {self._IS} ? AND method=?",
-                                         r[:3]).fetchone()
-                if not exists:
-                    self.db.execute("INSERT INTO item_tickers (item_id, ticker, method, confidence) VALUES (?,?,?,?)", r)
-            self.db.execute("UPDATE items SET status='tagged' WHERE id=? AND status='new'", (item_id,))
+            self._tag_rows(item_id, rows)
+
+    # event sink: the outbox (sink.py) -------------------------------------------------------------------------
+    def sink_config(self):
+        """{url, token_file} when a sink is set, else None (the default: nothing is queued)."""
+        url, tf = self.get_setting(sink.URL_KEY), self.get_setting(sink.TOKEN_FILE_KEY)
+        return {"url": url, "token_file": tf} if url and tf else None
+
+    def _state(self, key, default=0):
+        r = self.db.execute("SELECT value FROM outbox_state WHERE key=?", (key,)).fetchone()
+        return json.loads(r["value"]) if r else default
+
+    def _set_state(self, key, value):
+        self.db.execute("INSERT INTO outbox_state (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, json.dumps(value)))
+
+    def _bump(self, key, n=1):
+        self._set_state(key, self._state(key) + n)
+
+    def _enqueue(self, facts) -> None:
+        """Queue facts inside the caller's transaction. At the cap a fact is dropped (the newest, never an older one) and
+        counted in `dropped`; a repeat of a queued fact is ignored."""
+        stamp = fmt_time(self.clock.now())
+        for f in facts:
+            if self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] >= sink.OUTBOX_CAP:
+                self._bump("dropped")
+                continue
+            self.db.execute("INSERT INTO outbox (kind, subject, ref, event_time, payload, created_at) VALUES (?,?,?,?,?,?) "
+                            "ON CONFLICT (kind, subject, ref) DO NOTHING",
+                            (f["kind"], f["subject"], f["ref"], f["event_time"], json.dumps(f["payload"], sort_keys=True), stamp))
+
+    def outbox_batch(self, limit=sink.BATCH):
+        """[(id, fact)] oldest first."""
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM outbox ORDER BY id LIMIT ?", (int(limit),)).fetchall()
+        return [(r["id"], {"kind": r["kind"], "subject": r["subject"], "ref": r["ref"], "event_time": r["event_time"],
+                           "payload": json.loads(r["payload"])}) for r in rows]
+
+    def _delete_ids(self, ids):
+        for i in ids:
+            self.db.execute("DELETE FROM outbox WHERE id=?", (i,))
+
+    def outbox_done(self, ids) -> None:
+        with self._lock, self.db:
+            self._delete_ids(ids)
+            self._bump("delivered", len(ids))
+            self._set_state("last_ok_at", fmt_time(self.clock.now()))
+            if not str(self._state("last_error", "")).startswith("refused_"):
+                self._set_state("last_error", "")           # a transport error heals; a refusal stays visible
+
+    def outbox_reject(self, ids, status) -> None:
+        """The receiver refused these facts themselves: dropped and counted, with the status code only."""
+        with self._lock, self.db:
+            self._delete_ids(ids)
+            self._bump("rejected", len(ids))
+            self._set_state("last_error", f"refused_{int(status)}")
+
+    def outbox_note_error(self, code) -> None:
+        with self._lock, self.db:
+            self._set_state("last_error", str(code)[:40])
+
+    def outbox_clear(self) -> int:
+        with self._lock, self.db:
+            n = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+            self.db.execute("DELETE FROM outbox")
+            return n
+
+    def outbox_status(self) -> dict:
+        with self._lock:
+            pending, oldest = self.db.execute("SELECT COUNT(*), MIN(created_at) FROM outbox").fetchone()
+            return {"pending": pending, "oldest": oldest, "cap": sink.OUTBOX_CAP, "dropped": self._state("dropped"),
+                    "rejected": self._state("rejected"), "delivered": self._state("delivered"),
+                    "last_ok_at": self._state("last_ok_at", None) or None, "last_error": self._state("last_error", "") or None}
 
     def archive_before(self, cutoff: datetime):
         """Retention hook (user politics, not built in step 1): archive to Parquet then delete older items."""
@@ -368,6 +464,8 @@ class NewsStore:
                 "ON CONFLICT(source) DO UPDATE SET ok=excluded.ok, detail=excluded.detail, at=excluded.at, "
                 "last_ok_at=excluded.last_ok_at, consecutive_failures=excluded.consecutive_failures",
                 (source, 1 if ok else 0, detail, stamp, last_ok, fails))
+            if not ok and fails == 1 and self.sink_config() is not None:      # the transition to failing, once per outage
+                self._enqueue([sink.stale_fact(source, prev["last_ok_at"] if prev else "", at)])
 
     def source_health(self) -> list[dict]:
         with self._lock:
