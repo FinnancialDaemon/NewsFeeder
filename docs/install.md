@@ -83,6 +83,18 @@ Example (scripted, throwaway home):
     printf '%s\n' 'postgresql://USER:PASSWORD@HOST:5432/DBNAME' | .venv/bin/newsfeeder db use postgres --dsn-stdin
     .venv/bin/newsfeeder db migrate --from sqlite --to postgres      # optional: copy what SQLite holds
 
+The role is created by the DBA, not by `db prepare` (which can create the database, never the role). `scripts/create_pg_role.sql`
+does it with least privilege: a plain `LOGIN` role (no superuser, createdb, createrole, replication) with `CONNECT` and `CREATE` on one
+database; the backend creates its own schema there and owns it, uses no extension, and its advisory lock needs no privilege.
+
+    psql -X -h HOST -U DBA -d postgres \
+         -v role=newsfeeder -v dbname=newsfeeder -v set_password=1 \
+         -f scripts/create_pg_role.sql
+
+`role` and `dbname` are required, with no defaults. `-v set_password=1` prompts for the password with psql `\password` (hidden, never in the file,
+argv or output); omit it to keep the current password. Optional: `-v skip_create_db=1` if the database exists, `-v connlimit=N` (default 20).
+Re-running is safe (existing role/database kept, attributes and grants re-applied).
+
 Back to SQLite: `newsfeeder db use sqlite` (the PostgreSQL data stays where it is).
 
 ## Registering the MCP server with an agent host
