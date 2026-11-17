@@ -3,7 +3,7 @@
   newsfeeder [--home DIR] [--instance NAME] [--port N] COMMAND
     run                                              the daemon in the foreground (default when no command is given)
     start | stop                                     the daemon in the background (pidfile, log file)
-    sources list|enable NAME --interval SECONDS|disable NAME
+    sources list|examples|enable NAME --interval SECONDS|disable NAME
     domains list|allow HOST|deny HOST                (the crawler's domain allow-list)
     watch list|add SYMBOL [NAME ...]|rm SYMBOL      (the symbols the ticker tagger looks for)
     lists list|show NAME [--history]|create NAME [--description T]|rm NAME|rename OLD NEW|add NAME SYMBOL...|
@@ -63,6 +63,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _mcp(args, instance)
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
+        if cmd == "sources" and args.sources_cmd == "examples":      # a shipped list: needs no database
+            return _sources(args, None, out)
         store = dbconfig.open_store(instance, clock, writer=cmd == "crawl")
         try:
             if cmd == "sources":
@@ -107,9 +109,15 @@ def _dsn_or_none(instance):
 
 # ---- sources and domains (user politics, stored in news.db) ---------------------------------------------------
 def _sources(args, store, out):
+    cmd = args.sources_cmd
+    if cmd == "examples":
+        out(f"# {EXAMPLE_LABEL}; none is enabled until you choose it. name, adapter, host, example interval (s), needs")
+        for e in news_sources.EXAMPLE_SOURCES:
+            out("\t".join([e["name"], e["adapter"], news_sources.example_host(e) or "-", str(int(e["interval_s"])),
+                           news_sources.example_needs(e) or "-"]))
+        return 0
     sources = settings.stored_sources(store)
     by_name = {s["name"]: s for s in sources}
-    cmd = args.sources_cmd
     if cmd == "list":
         out(f"{'source':16} {'adapter':12} {'state':9} {'interval':>8}")
         for s in sources:
@@ -622,6 +630,7 @@ def build_parser():
     s = fs.add_parser("sources", help="list, enable or disable news sources (none is enabled by default)")
     ss = s.add_subparsers(dest="sources_cmd", required=True)
     ss.add_parser("list", help="stored sources and the shipped examples")
+    ss.add_parser("examples", help="the shipped examples as tab-separated lines (name, adapter, host, example interval, needs); used by setup.sh")
     en = ss.add_parser("enable", help="enable (and adopt, for an example) a source; you give the interval")
     en.add_argument("name")
     en.add_argument("--interval", type=float, help="seconds between fetches (required, no default)")

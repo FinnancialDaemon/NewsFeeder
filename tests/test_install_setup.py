@@ -227,6 +227,7 @@ def test_setup_interactive_via_stdin(home):
     answers = "\n".join([
         "",                                 # storage backend: skipped (stays SQLite)
         "me@corp.com",                      # contact
+        "",                                 # the example menu: nothing picked
         "bad host", "www.federalreserve.gov", "",          # domains (one invalid, re-asked)
         "fed_press:900", "",                # sources
         "NVDA:Nvidia", "",                  # watch
@@ -368,3 +369,81 @@ def test_setup_postgres_full_flow(home, tmp_path):
     finally:
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute(f"DROP SCHEMA IF EXISTS newsfeeder_{inst} CASCADE")
+
+
+# ---- selectable example sources (--enable-sources, --allow-source-domains, the numbered menu) -------------------
+def test_setup_help_lists_the_source_selection_options():
+    out = sh(ROOT / "setup.sh", "-h").stdout
+    assert "--enable-sources" in out and "--allow-source-domains" in out
+
+
+@needs_nf
+def test_setup_enable_sources_by_name_number_and_range_with_hosts(home):
+    out = subprocess.run([str(NF_BIN), "--home", str(home), "sources", "examples"], capture_output=True, text=True).stdout
+    names = [l.split("\t")[0] for l in out.splitlines() if l and not l.startswith("#")]
+    n = names.index("sec_press") + 1
+    r = setup(home, "--non-interactive", "--backend", "sqlite", "--enable-sources", f"fed_monetary,{n}-{n}:900",
+              "--allow-source-domains")
+    assert r.returncode == 0, r.stdout + r.stderr
+    s = settings_in_db(home)
+    assert all(x in s["news_sources"] for x in ("fed_monetary", "sec_press")) and "900" in s["news_sources"]
+    assert "www.federalreserve.gov" in s["news_allowed_domains"] and "www.sec.gov" in s["news_allowed_domains"]
+
+
+@needs_nf
+def test_setup_enable_sources_without_allow_flag_allows_no_host(home):
+    r = setup(home, "--non-interactive", "--backend", "sqlite", "--enable-sources", "fed_monetary:900")
+    assert r.returncode == 0, r.stdout + r.stderr
+    s = settings_in_db(home)
+    assert "fed_monetary" in s["news_sources"] and "news_allowed_domains" not in s
+
+
+@needs_nf
+def test_setup_enable_sources_all_skips_the_ones_that_need_a_key_or_url(home):
+    r = setup(home, "--non-interactive", "--backend", "sqlite", "--enable-sources", "all:1800", "--allow-source-domains")
+    assert r.returncode == 0, r.stdout + r.stderr
+    s = settings_in_db(home)
+    assert "bls_cpi" in s["news_sources"] and "finnhub" not in s["news_sources"] and "company_ir" not in s["news_sources"]
+    assert "finnhub.io" not in s["news_allowed_domains"]
+
+
+@needs_nf
+@pytest.mark.parametrize("pick, message", [
+    ("nope:900", "no example source named"), ("99:900", "no example number"), ("fed_monetary", "LIST:SECONDS"),
+    ("fed_monetary:0", "positive"), ("fed_monetary:abc", "positive number"), ("5-2:900", "bad range"),
+])
+def test_setup_enable_sources_bad_item_changes_nothing(home, pick, message):
+    r = setup(home, "--non-interactive", "--backend", "sqlite", "--enable-sources", pick)
+    assert r.returncode == 2 and message in r.stderr and "nothing was changed" in r.stderr
+    assert settings_in_db(home) == {} and not (home / "instances" / "t" / "backend.json").exists()
+
+
+@needs_nf
+def test_setup_interactive_menu_picks_sources_asks_the_interval_and_the_hosts(home):
+    answers = "\n".join([
+        "",                                 # storage backend: skipped
+        "me@corp.com",                      # contact
+        "nope", "sec_press,fed_monetary",   # menu: one invalid pick (re-asked), then a valid one
+        "soon", "900",                      # interval: invalid, re-asked
+        "y",                                # also allow the hosts
+        "", "",                             # extra domains, extra NAME:SECONDS: none
+        "",                                 # watch: none
+        "",                                 # token: skipped
+        "n", "n", "n",                      # start, crawl, register
+    ]) + "\n"
+    r = setup(home, stdin=answers)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "example, not a recommendation" in r.stdout and " 1) " in r.stdout        # the numbered menu, labelled
+    assert "no example source named" in r.stderr and "NAME:SECONDS" in r.stderr
+    assert "www.sec.gov" in r.stdout                                                  # the hosts are shown before they are allowed
+    s = settings_in_db(home)
+    assert "sec_press" in s["news_sources"] and "fed_monetary" in s["news_sources"] and "900" in s["news_sources"]
+    assert "www.sec.gov" in s["news_allowed_domains"] and "www.federalreserve.gov" in s["news_allowed_domains"]
+
+
+@needs_nf
+def test_setup_interactive_menu_empty_pick_enables_nothing(home):
+    answers = "\n".join(["", "", "", "", "", "", "", "", "", ""]) + "\n"
+    r = setup(home, stdin=answers)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "news_sources" not in settings_in_db(home)

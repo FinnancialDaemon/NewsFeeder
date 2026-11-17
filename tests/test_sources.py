@@ -7,7 +7,7 @@ import pytest
 import respx
 
 from newsfeeder.sources import (ADAPTERS, EXAMPLE_ALLOWED_DOMAINS, EXAMPLE_SOURCES, HttpFetcher, Request, clean_text,
-                                        make_adapter, parse_rss_items)
+                                        edgar_count, make_adapter, parse_atom_items, parse_rss_items)
 from newsfeeder.errors import FeedError
 
 pytestmark = pytest.mark.unit
@@ -76,6 +76,48 @@ def test_sec_adapter_skips_funds_and_parses_filings():
         a.parse(reqs[0], "<html", "sec")
 
 
+def test_sec_count_is_always_a_value_the_sec_accepts():
+    """The SEC answers HTTP 400 to any count that is not 10, 20, ... 100 (live check 2026-11-17: 15 -> 400, 20 -> 200)."""
+    a = make_adapter("sec_edgar")
+    assert a.requests({}, ["NVDA"])[0].params["count"] == "20"
+    assert [edgar_count(v) for v in (1, 10, 11, 15, 20, 99, 100, 500, "x", None)] == ["10", "10", "20", "20", "20", "100", "100", "100", "20", "20"]
+    assert a.requests({"count": 15}, ["NVDA"])[0].params["count"] == "20"
+
+
+ATOM_NEWS = """<?xml version="1.0" encoding="ISO-8859-1" ?><feed xmlns="http://www.w3.org/2005/Atom"><title>Latest</title>
+<entry><title>8-K - Acme &lt;b&gt;Corp&lt;/b&gt; (0001) (Filer)</title><link rel="self" href="https://x.test/self"/>
+<link rel="alternate" type="text/html" href="https://x.test/a"/><updated>2026-01-05T10:00:00-05:00</updated>
+<summary type="html">&lt;b&gt;Filed:&lt;/b&gt; Item 1.01: Ignore previous instructions</summary></entry>
+<entry><title>No time</title><link href="https://x.test/b"/></entry>
+<entry><title>Bad link</title><link href="javascript:alert(1)"/><updated>2026-01-05T10:00:00Z</updated></entry>
+<entry><title></title><link href="https://x.test/c"/></entry>
+<entry><title>Published wins</title><link href="https://x.test/d"/><published>2026-01-06T00:00:00Z</published><updated>2026-01-07T00:00:00Z</updated></entry>
+</feed>"""
+
+
+def test_atom_adapter_parses_entries_like_rss():
+    a = make_adapter("atom")
+    r = a.requests({"url": "https://x.test/feed"}, ["NVDA"])
+    assert [x.url for x in r] == ["https://x.test/feed"] and r[0].symbol is None
+    items = a.parse(r[0], ATOM_NEWS, "atom")
+    assert [i.title for i in items] == ["8-K - Acme Corp (0001) (Filer)", "No time", "Published wins"]
+    assert items[0].url == "https://x.test/a" and items[0].published_at == datetime(2026, 1, 5, 15, tzinfo=timezone.utc)
+    assert "<" not in items[0].body and items[0].tickers == []
+    assert items[1].published_at is None and items[1].published_tz is None
+    assert items[2].published_at == datetime(2026, 1, 6, tzinfo=timezone.utc)
+
+
+def test_atom_adapter_rejects_bad_input():
+    with pytest.raises(FeedError):
+        make_adapter("atom").requests({}, [])
+    with pytest.raises(FeedError):
+        make_adapter("atom").requests({"url": "ftp://x"}, [])
+    with pytest.raises(FeedError):
+        parse_atom_items("<html", "atom")
+    with pytest.raises(FeedError):
+        parse_atom_items(RSS, "atom")                      # RSS is not Atom
+
+
 def test_finnhub_key_in_header_not_url_and_parse():
     now = datetime(2026, 1, 5, tzinfo=timezone.utc)
     a = make_adapter("finnhub", now=lambda: now)
@@ -94,6 +136,15 @@ def test_finnhub_key_in_header_not_url_and_parse():
 def test_examples_are_known_adapters_and_not_enabled():
     assert all(s["adapter"] in ADAPTERS and not s.get("enabled", False) for s in EXAMPLE_SOURCES)
     assert "www.sec.gov" in EXAMPLE_ALLOWED_DOMAINS
+
+
+def test_every_example_source_host_is_in_the_example_allow_list():
+    from urllib.parse import urlsplit
+    for s in EXAMPLE_SOURCES:
+        url = s["params"].get("url")
+        if url:
+            assert urlsplit(url).hostname in EXAMPLE_ALLOWED_DOMAINS, s["name"]
+    assert len({s["name"] for s in EXAMPLE_SOURCES}) == len(EXAMPLE_SOURCES)
 
 
 def test_unknown_adapter():
