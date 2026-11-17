@@ -35,17 +35,38 @@ def cli(inst, *argv, stdin=None, monkeypatch=None):
     return code, "\n".join(lines)
 
 
-def test_default_is_sqlite_and_nothing_is_written(inst):
+def test_default_is_postgres_and_fails_clearly_without_a_dsn(inst, monkeypatch):
+    monkeypatch.delenv("NEWSFEEDER_DB_URL")
+    with pytest.raises(ConfigError) as e:
+        dbconfig.resolve(inst)
+    assert "no connection string" in str(e.value) and "db use postgres --dsn-stdin" in str(e.value) and "db use sqlite" in str(e.value)
+    assert not inst.news_db.exists() and not inst.backend_file.exists()      # no silent SQLite fallback, nothing created
+    code, text = cli(inst, "status")
+    assert code == 1 and "error:" in text and not inst.news_db.exists()
+
+
+def test_default_with_a_saved_dsn_is_postgres(inst, monkeypatch):
+    monkeypatch.delenv("NEWSFEEDER_DB_URL")
+    dbconfig.save_dsn(inst, URL)
     be = dbconfig.resolve(inst)
-    assert (be.kind, be.source) == ("sqlite", "default") and not inst.backend_file.exists()
-    code, text = cli(inst, "db", "status")
-    assert code == 0 and "backend: sqlite (from default)" in text and str(inst.news_db) in text
+    assert (be.kind, be.source, be.schema) == ("postgres", "default", "newsfeeder_paper")
+    assert SECRET not in repr(be)
 
 
-def test_use_sqlite_writes_the_bootstrap_file_outside_the_database(inst):
+def test_existing_sqlite_instance_keeps_working(inst, monkeypatch):
+    monkeypatch.delenv("NEWSFEEDER_DB_URL")
+    inst.news_db.parent.mkdir(parents=True, exist_ok=True)
+    inst.news_db.write_bytes(b"")
+    be = dbconfig.resolve(inst)
+    assert (be.kind, be.source) == ("sqlite", "existing news.db")
+
+
+def test_use_sqlite_writes_the_bootstrap_file_outside_the_database(inst, monkeypatch):
+    monkeypatch.delenv("NEWSFEEDER_DB_URL")
     code, text = cli(inst, "db", "use", "sqlite")
     assert code == 0 and json.loads(inst.backend_file.read_text()) == {"backend": "sqlite"}
     assert dbconfig.resolve(inst).source == "backend.json" and "next daemon" in text
+    assert "backend: sqlite (from backend.json)" in cli(inst, "db", "status")[1]
 
 
 def test_env_url_overrides_the_file(inst, monkeypatch):
@@ -59,7 +80,8 @@ def test_env_url_overrides_the_file(inst, monkeypatch):
     assert dbconfig.resolve(inst).source == "backend.json"
 
 
-def test_a_broken_choice_file_or_bad_value_is_an_error_not_a_silent_default(inst):
+def test_a_broken_choice_file_or_bad_value_is_an_error_not_a_silent_default(inst, monkeypatch):
+    monkeypatch.delenv("NEWSFEEDER_DB_URL")
     inst.root.mkdir(parents=True)
     inst.backend_file.write_text("{nope")
     with pytest.raises(ConfigError):
@@ -108,6 +130,7 @@ def test_use_postgres_without_the_extra_says_how_to_install_it(inst, monkeypatch
 
 
 def test_use_postgres_saves_the_dsn_without_printing_it_and_status_hides_the_password(inst, monkeypatch):
+    monkeypatch.delenv("NEWSFEEDER_DB_URL")
     code, text = cli(inst, "db", "use", "postgres", "--dsn-stdin", "--no-check", stdin=URL + "\n", monkeypatch=monkeypatch)
     assert code == 0 and SECRET not in text and str(inst.pg_dsn_file) in text
     assert json.loads(inst.backend_file.read_text()) == {"backend": "postgres"}

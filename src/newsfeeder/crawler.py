@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from newsfeeder import market as market_clock
 from newsfeeder.errors import FeedError
 from newsfeeder.sources import RawItem, Response, make_adapter
 from newsfeeder.tagging import tag_item
@@ -46,10 +47,12 @@ class SourceReport:
 
 
 class Crawler:
-    def __init__(self, store, fetcher, clock, sources, watchlist=None, *, rng=random.random):
+    def __init__(self, store, fetcher, clock, sources, watchlist=None, *, rng=random.random, market=None):
+        """`market`: None (every source keeps its own interval) or a callable/value giving `market.MarketSettings`; then
+        outside the standard window no source runs faster than the off-hours interval (news is slowed, never paused)."""
         self.store, self.fetcher, self.clock = store, fetcher, clock
-        self._sources, self._watchlist, self._rng = sources, watchlist, rng
-        self._due: dict[str, object] = {}        # source -> next due datetime
+        self._sources, self._watchlist, self._rng, self._market = sources, watchlist, rng, market
+        self._last: dict[str, tuple] = {}        # source -> (last run datetime, jitter factor); due time is derived on each tick
         self._failures: dict[str, int] = {}
         self._validators: dict[tuple, dict] = {}  # (source, url, params) -> {etag, last_modified}
 
@@ -61,9 +64,31 @@ class Crawler:
         w = self._watchlist() if callable(self._watchlist) else self._watchlist
         return dict(w or {})
 
+    def _market_settings(self):
+        m = self._market() if callable(self._market) else self._market
+        return m
+
+    def interval_for(self, cfg: SourceConfig, now=None) -> float:
+        """The interval in force now: the source's own in the standard window, else the slower of it and the off-hours one."""
+        m = self._market_settings()
+        if m is None:
+            return cfg.interval_s
+        now = now or self.clock.now()
+        return market_clock.effective_interval(cfg.interval_s, market_clock.phase(now, m)[0], m)
+
+    def next_due(self, cfg: SourceConfig):
+        """Last run + the interval in force NOW (so a phase change takes effect at once, not after the old long wait)."""
+        last = self._last.get(cfg.name)
+        if last is None:
+            return None
+        at, jitter = last
+        n = self._failures.get(cfg.name, 0)
+        delay = min(self.interval_for(cfg) * 2 ** n, BACKOFF_CAP_S) if n else self.interval_for(cfg)
+        return at + timedelta(seconds=delay * (1 + JITTER_FRACTION * jitter))
+
     def due(self) -> list[SourceConfig]:
         now = self.clock.now()
-        return [c for c in self._configs() if c.enabled and self._due.get(c.name, now) <= now]
+        return [c for c in self._configs() if c.enabled and (self.next_due(c) or now) <= now]
 
     def tick(self) -> dict[str, SourceReport]:
         """Run every enabled source that is due once. Returns a report per source that ran."""
@@ -131,11 +156,9 @@ class Crawler:
         failed = bool(rep.errors) and not succeeded    # partial failures keep the normal schedule
         if failed:
             self._failures[cfg.name] = self._failures.get(cfg.name, 0) + 1
-            delay = min(cfg.interval_s * 2 ** self._failures[cfg.name], BACKOFF_CAP_S)
         else:
             self._failures[cfg.name] = 0
-            delay = cfg.interval_s
-        self._due[cfg.name] = now + timedelta(seconds=delay * (1 + JITTER_FRACTION * self._rng()))
+        self._last[cfg.name] = (now, self._rng())
         detail = (f"{rep.new} new, {rep.duplicate} duplicate, {rep.not_modified} not modified"
                   + (f"; {len(rep.errors)} errors: {rep.errors[0][:200]}" if rep.errors else ""))
         try:

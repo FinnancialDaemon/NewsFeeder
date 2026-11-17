@@ -14,8 +14,7 @@ Usage: ./setup.sh [options]
   --home DIR              data directory (default: the program's own: NEWSFEEDER_HOME or ~/.newsfeeder)
   --instance NAME         data set name (default: the program's own)
   --non-interactive       ask nothing; do only what the flags below say (no flag = no change)
-  --backend sqlite|postgres   storage backend (SQLite is the default if you never choose; PostgreSQL needs
-                          ./install.sh --with-postgres). Done first: settings are stored in the active backend
+  --backend sqlite|postgres   storage backend (PostgreSQL is the default; choose sqlite explicitly if you want it). Done first: settings are stored in the active backend
   --pg-dsn-file PATH      postgres: file holding the connection string (one line; copied to <home>/secrets, mode 600;
                           never printed). Without it the saved one is used, or the wizard asks (hidden input)
   --pg-create-database    postgres: create the database named in the connection string if it is missing
@@ -147,7 +146,7 @@ if [ "$NONINT" = 0 ]; then
   echo "(data home: $HOME_DIR; instance: ${INSTANCE_ARG:-default})"
   echo
   if [ -z "$BACKEND" ]; then
-    ask "Storage backend: 'sqlite' (the default when you choose nothing) or 'postgres' (needs ./install.sh --with-postgres) (empty = skip):"
+    ask "Storage backend: 'postgres' (the default; needs a connection string) or 'sqlite' (explicit opt-in) (empty = skip):"
     BACKEND="$(printf '%s' "$ANSWER" | tr '[:upper:]' '[:lower:]')"
     if [ "$BACKEND" = "postgres" ] || [ "$BACKEND" = "postgresql" ]; then
       BACKEND=postgres

@@ -1,6 +1,6 @@
 # NewsFeeder
 
-Standalone financial-news service: crawls the sources the user enables, stores items in its own SQLite `news.db`,
+Standalone financial-news service: crawls the sources the user enables, stores items in its own PostgreSQL database (default; SQLite `news.db` is an explicit opt-in),
 serves them over a **read-only REST API** (`/v1`, default port 8701) and to agents over an **MCP server and skill**
 (`newsfeeder mcp`). It does nothing else: no sentiment, no scores, no prices, no analysis, no orders.
 
@@ -22,7 +22,7 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 
 ## Environment
 - Python 3.12, always in `.venv` (never install into system Python): `./install.sh --with-tests` (see `docs/install.md`).
-- Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned (`psycopg` is an optional extra like `mcp`: `./install.sh --with-postgres`, `requirements-postgres.lock`); ask before adding one and pin it
+- Run tests with `.venv/bin/pytest` (fast, all offline). Dependencies are pinned (`psycopg` is installed by default by `./install.sh`, `--no-postgres` skips it, `--with-postgres` is a no-op; `requirements-postgres.lock`); ask before adding one and pin it
   in `pyproject.toml` and the lock files.
 - Data lives outside the repo: `NEWSFEEDER_HOME` (default `~/.newsfeeder`), instance via `--instance`. Tests use a temp
   home; never point tests or experiments at a real home you care about. Secrets (tokens, `finnhub.key`) stay outside the repo.
@@ -45,11 +45,13 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 - The `mcp` package is an optional extra; the core must run (and its tests pass) without importing it.
 - **Scripts:** `install.sh` never uses system pip or sudo; `setup.sh` only calls the `newsfeeder` CLI (no direct DB or network access), validates
   all input before the first change, adopts no default (empty answer or missing flag = skip), never prints a token and never overwrites a token file.
-- **Storage:** SQLite `news.db` by default; PostgreSQL optional, one backend active at a time (`<instance>/backend.json`, or `NEWSFEEDER_DB_URL`).
+- **Storage:** PostgreSQL is the default backend (since 2026-11-16): a new instance with no connection string fails with a message saying how to set it, never falls back to SQLite silently. SQLite stays an explicit opt-in (`newsfeeder db use sqlite`), is what the fast unit tests use (conftest sets `NEWSFEEDER_DB_URL=sqlite`), and an existing instance that already has a `news.db` and no choice file keeps working as SQLite (migrate with `db migrate --from sqlite --to postgres`). One backend active at a time (`<instance>/backend.json`, or `NEWSFEEDER_DB_URL`).
   The core runs and its tests pass without `psycopg`. The DSN lives only in `<home>/secrets/postgres-<instance>.dsn` (mode 600) or the
   environment: never in a database, repo, log, error, argv or script output. One writer per Postgres schema (advisory lock). Every store
   feature (search, lists, tagging, export/import, tokens) must behave identically on both; shared tests run on both.
   Postgres tests need `NEWSFEEDER_TEST_PG_DSN` (local server, throwaway schemas) and skip otherwise.
+- **Market clock** (`market.py`, `newsfeeder market ...`): pure phase function; user state in `news.db` settings (`market.tz`, `market.open`, `market.close`, `market.lead_minutes`, `market.offhours_interval_s`, `market.holidays`, same names as the DataFeeder; holiday entries `{day, kind, close, name}`; old `market_*` keys are read as a fallback); shipped values are labelled examples. News is never paused: off hours only slow sources (never faster than their own interval).
+- **Contact is not set by default, on purpose** (SEC needs a real address and the program must not invent one): the user sets it with `newsfeeder contact set EMAIL`.
 - Keep `docs/feeds_api.md` in sync with `api.py`; every change ships with tests.
 
 ## Working style

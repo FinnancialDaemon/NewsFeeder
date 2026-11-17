@@ -13,6 +13,7 @@ import threading
 from newsfeeder import settings, sources as news_sources
 from newsfeeder.api import NewsContext, make_server
 from newsfeeder.clock import SystemClock
+from newsfeeder import market as market_clock
 from newsfeeder.crawler import Crawler
 from newsfeeder.errors import ConfigError, NewsFeederError
 from newsfeeder.fetch import resolve_contact
@@ -79,7 +80,7 @@ class _SettingsFetcher:
 
 
 def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None):
-    crawler = Crawler(store, _SettingsFetcher(cfg), clock, cfg.sources, cfg.watchlist)
+    crawler = Crawler(store, _SettingsFetcher(cfg), clock, cfg.sources, cfg.watchlist, market=lambda: market_clock.load(store))
     while not stop.is_set():
         try:
             store.check_writer_lock()        # Postgres: the single-writer lock must still be held, else stop

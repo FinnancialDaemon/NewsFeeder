@@ -1,4 +1,4 @@
-"""Which storage backend is active, and how to open it. Exactly one per instance: SQLite (default) or PostgreSQL.
+"""Which storage backend is active, and how to open it. Exactly one per instance: PostgreSQL (the default, optionally with TimescaleDB) or SQLite (explicit opt-in).
 
 The choice is a small bootstrap file outside any database (`<instance>/backend.json`), written by `newsfeeder db use`.
 `NEWSFEEDER_DB_URL` overrides it (tests, containers): a `postgresql://...` URL selects Postgres, `sqlite` forces SQLite.
@@ -17,7 +17,7 @@ from newsfeeder.errors import ConfigError
 
 ENV_URL = "NEWSFEEDER_DB_URL"
 KINDS = ("sqlite", "postgres")
-EXTRA_HINT = "the PostgreSQL backend needs the 'postgres' extra: ./install.sh --with-postgres (or: .venv/bin/pip install -e '.[postgres]')"
+EXTRA_HINT = "the PostgreSQL backend needs the 'postgres' extra: run ./install.sh (it is installed by default; do not pass --no-postgres)"
 _URI = re.compile(r"^postgres(ql)?://", re.I)
 _KV_PASSWORD = re.compile(r"(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|\S+)", re.I)
 
@@ -150,7 +150,9 @@ def load_dsn(instance) -> str:
 
 
 def resolve(instance) -> Backend:
-    """The active backend: NEWSFEEDER_DB_URL, else backend.json, else SQLite."""
+    """The active backend: NEWSFEEDER_DB_URL, else backend.json, else PostgreSQL (the default; no silent fallback to SQLite:
+    without a connection string this raises with the way to set one). One compatibility rule: an instance that already has
+    a `news.db` and no choice file is an existing SQLite instance and keeps working as SQLite."""
     env = os.environ.get(ENV_URL, "").strip()
     if env:
         if env.lower() in ("sqlite", "sqlite:"):
@@ -159,7 +161,18 @@ def resolve(instance) -> Backend:
     kind = read_choice(instance)
     if kind == "postgres":
         return Backend("postgres", "backend.json", load_dsn(instance), schema_name(instance.name))
-    return Backend("sqlite", "backend.json" if kind else "default")
+    if kind == "sqlite":
+        return Backend("sqlite", "backend.json")
+    if kind is None and instance.news_db.exists():
+        return Backend("sqlite", "existing news.db")
+    try:
+        return Backend("postgres", "default", load_dsn(instance), schema_name(instance.name))
+    except ConfigError as e:
+        if kind is None:
+            raise ConfigError(f"{e}. PostgreSQL is the default storage: set the connection string with "
+                              "'newsfeeder db use postgres --dsn-stdin' (or NEWSFEEDER_DB_URL), "
+                              "or choose SQLite explicitly with 'newsfeeder db use sqlite'") from None
+        raise
 
 
 # ---- opening ---------------------------------------------------------------------------------------------------------

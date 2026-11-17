@@ -34,6 +34,7 @@ esac
 def sh(script, *args, env=None, stdin=None, cwd=None):
     e = dict(os.environ)
     e.update(env or {})
+    e = {k: v for k, v in e.items() if v is not None}        # env={'X': None} unsets X
     return subprocess.run([BASH, str(script), *args], input=stdin, capture_output=True, text=True, env=e,
                           cwd=cwd, timeout=120)
 
@@ -74,7 +75,7 @@ def test_install_runs_steps_and_is_idempotent(inst_dir):
     assert r.returncode == 0, r.stderr
     calls = log.read_text()
     assert "-m venv" in calls and "requirements.lock -r requirements-mcp.lock" in calls
-    assert "--no-deps -e .[mcp]" in calls and "-m pip check" in calls
+    assert "--no-deps -e .[mcp,postgres]" in calls and "-m pip check" in calls
     assert "next step: ./setup.sh" in r.stdout
     assert (d / ".venv/bin/python").exists()
     log.write_text("")
@@ -87,13 +88,13 @@ def test_install_no_mcp_and_with_tests(inst_dir):
     d, stub, env, log = inst_dir
     assert sh(d / "install.sh", "--python", str(stub), "--no-mcp", env=env).returncode == 0
     calls = log.read_text()
-    assert "requirements-mcp.lock" not in calls and "-e ." in calls and "[mcp" not in calls
+    assert "requirements-mcp.lock" not in calls and "-e .[postgres]" in calls and "[mcp" not in calls
     log.write_text("")
     assert sh(d / "install.sh", "--python", str(stub), "--with-tests", env=env).returncode == 0
-    assert "-e .[mcp,test]" in log.read_text()
+    assert "-e .[mcp,postgres,test]" in log.read_text()
     log.write_text("")
     assert sh(d / "install.sh", "--python", str(stub), "--no-mcp", "--with-tests", env=env).returncode == 0
-    assert "-e .[test]" in log.read_text()
+    assert "-e .[postgres,test]" in log.read_text()
 
 
 def test_install_dry_run_changes_nothing(inst_dir):
@@ -251,17 +252,20 @@ def test_setup_interactive_empty_answers_change_nothing(home):
 
 
 # ---- the optional PostgreSQL backend ---------------------------------------------------------------------------
-def test_install_postgres_extra_is_opt_in(inst_dir):
+def test_install_postgres_extra_is_default_and_no_postgres_skips_it(inst_dir):
     d, stub, env, log = inst_dir
     r = sh(d / "install.sh", "--python", str(stub), env=env)
-    assert r.returncode == 0 and "requirements-postgres.lock" not in log.read_text()
-    assert "--with-postgres" in r.stdout
+    assert r.returncode == 0 and "requirements-postgres.lock" in log.read_text() and "-e .[mcp,postgres]" in log.read_text()
     shutil.rmtree(d / ".venv")
     log.write_text("")
-    r = sh(d / "install.sh", "--python", str(stub), "--with-postgres", env=env)
+    r = sh(d / "install.sh", "--python", str(stub), "--with-postgres", env=env)       # accepted, same as the default
+    assert r.returncode == 0 and "-e .[mcp,postgres]" in log.read_text()
+    shutil.rmtree(d / ".venv")
+    log.write_text("")
+    r = sh(d / "install.sh", "--python", str(stub), "--no-postgres", env=env)
     calls = log.read_text()
-    assert r.returncode == 0 and "requirements-postgres.lock" in calls and "-e .[mcp,postgres]" in calls
-    assert "sudo" not in r.stdout and "--with-postgres" in sh(d / "install.sh", "-h").stdout
+    assert r.returncode == 0 and "requirements-postgres.lock" not in calls and "[mcp,postgres" not in calls
+    assert "--no-postgres" in r.stdout and "sudo" not in r.stdout and "--no-postgres" in sh(d / "install.sh", "-h").stdout
 
 
 def test_setup_help_lists_the_backend_options():
@@ -279,9 +283,9 @@ def _backend_file(home):
 def test_setup_backend_sqlite_is_explicit_and_default_changes_nothing(home):
     assert setup(home, "--non-interactive").returncode == 0
     assert not _backend_file(home).exists()
-    r = setup(home, "--non-interactive", "--backend", "sqlite")
-    assert r.returncode == 0 and "backend: sqlite (from backend.json)" in r.stdout
-    assert setup(home, "--non-interactive", "--backend", "sqlite").returncode == 0
+    r = setup(home, "--non-interactive", "--backend", "sqlite", env={"NEWSFEEDER_DB_URL": None})
+    assert r.returncode == 0 and "-> newsfeeder db use sqlite" in r.stdout and _backend_file(home).exists()
+    assert setup(home, "--non-interactive", "--backend", "sqlite", env={"NEWSFEEDER_DB_URL": None}).returncode == 0
 
 
 @needs_nf
@@ -345,11 +349,13 @@ def test_setup_postgres_full_flow(home, tmp_path):
     f.write_text(dsn + "\n")
     base = ("--non-interactive", "--instance", inst, "--backend", "postgres", "--pg-dsn-file", str(f))
 
-    def run(*a):
+    def run(*a, sqlite=False):
         e = {"NEWSFEEDER_BIN": str(NF_BIN), "HOME": str(home.parent)}
+        if not sqlite:
+            e["NEWSFEEDER_DB_URL"] = None                        # after the switch the real resolution applies, no forced SQLite
         return sh(ROOT / "setup.sh", "--home", str(home), *a, env=e)
     try:
-        assert run("--non-interactive", "--instance", inst, "--watch", "NVDA").returncode == 0
+        assert run("--non-interactive", "--instance", inst, "--watch", "NVDA", sqlite=True).returncode == 0
         r = run(*base, "--db-migrate")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "backend: postgres (from backend.json)" in r.stdout and "count verified" in r.stdout

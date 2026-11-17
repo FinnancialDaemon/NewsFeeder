@@ -55,7 +55,7 @@ Tables (UTC timestamps, source time zone kept):
 - Raw text is kept with `raw_hash` so any row can be audited.
 
 ## Optional PostgreSQL backend (decision 2026-11-08; `dbconfig.py`, `pgdb.py`, `pgstore.py`, `migrate.py`, `dbcmd.py`)
-- **One backend per instance, never both.** SQLite is the default. PostgreSQL (plain, no extension) is chosen with `newsfeeder db use
+- **One backend per instance, never both.** PostgreSQL (plain, no extension) is the default since 2026-11-16: no connection string means an error that says how to set one, never a silent SQLite. SQLite is an explicit opt-in; an instance with an existing `news.db` and no choice file stays SQLite. The choice is made with `newsfeeder db use
   sqlite|postgres`, which writes `<instance>/backend.json` (outside any database). `NEWSFEEDER_DB_URL` (`postgresql://...` or `sqlite`)
   overrides it, for tests and containers. It takes effect at the next daemon/API/MCP start.
 - **Extra, not core:** `psycopg[binary]` 3 and `psycopg-pool`, pinned in `pyproject.toml` (`[postgres]`) and `requirements-postgres.lock`;
@@ -143,7 +143,7 @@ Stdlib HTTP server on 127.0.0.1. Every route is GET; anything else is 405.
 - Scope: only `read:untrusted` tokens are served (raw title and body).
 
 ## CLI and daemon (built: `cli.py`, `daemon.py`)
-`newsfeeder [--home DIR] [--instance NAME] [--port N] COMMAND`: `run` (default), `start`, `stop`, `sources list|enable|disable`, `domains list|allow|deny`, `watch list|add|rm`, `lists ...`, `names list|set|rm`, `contact show|set`, `crawl once`, `news`, `status`, `tokens create|list|revoke|rotate|audit`. Every setting command writes `news.db` directly (no token needed: the CLI is run by the owner of the machine); the daemon picks the change up on its next tick. `status` warns while no contact is set (SEC refuses agents without one).
+`newsfeeder [--home DIR] [--instance NAME] [--port N] COMMAND`: `run` (default), `start`, `stop`, `sources list|enable|disable`, `domains list|allow|deny`, `watch list|add|rm`, `lists ...`, `names list|set|rm`, `contact show|set`, `crawl once`, `news`, `status`, `tokens create|list|revoke|rotate|audit`. Every setting command writes `news.db` directly (no token needed: the CLI is run by the owner of the machine); the daemon picks the change up on its next tick. `market show|set`, `market holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name]|rm DATE|reset` (market clock: `market.tz`, `market.open`, `market.close`, `market.lead_minutes`, `market.offhours_interval_s`, `market.holidays` with entries `{day, kind, close, name}`, same as the DataFeeder; old `market_*` keys are read as fallback; the crawler never pauses, off hours it only slows to the off-hours interval, never faster than a source's own, and re-evaluates the interval at each phase change). `status` shows the phase and warns while no contact is set (not set by default, on purpose) (SEC refuses agents without one).
 
 The daemon is one process: the API server thread plus a crawler thread sharing one `NewsStore` (lock-guarded connection). It exits 1 if `news.db` cannot be opened or the port is taken; SIGTERM/SIGINT stop it cleanly; a pidfile prevents a second daemon per instance.
 

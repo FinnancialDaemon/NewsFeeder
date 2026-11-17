@@ -4,13 +4,14 @@ Two scripts at the repo root. Both are plain bash (3.2 and newer), safe to re-ru
 
 ## install.sh
 
-    ./install.sh [--no-mcp] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
+    ./install.sh [--no-mcp] [--no-postgres] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
 
 | Flag | Effect |
 |---|---|
 | (none) | `.venv` from `requirements.lock` + `requirements-mcp.lock`, then `pip install -e '.[mcp]'` |
 | `--no-mcp` | skip `requirements-mcp.lock` and the `[mcp]` extra (the core runs without the `mcp` package) |
-| `--with-postgres` | also `requirements-postgres.lock` and the `[postgres]` extra (psycopg 3 and its pool). Only needed to use PostgreSQL; it installs no server |
+| `--no-postgres` | skip `requirements-postgres.lock` and the `[postgres]` extra; then only SQLite works (`newsfeeder db use sqlite`) |
+| `--with-postgres` | accepted, does nothing: the PostgreSQL driver (psycopg 3 and its pool) is installed by default; no server is installed |
 | `--with-tests` | also the `[test]` extra (pytest, respx) |
 | `--python PATH` | the Python 3.12 used to create `.venv` (default: `python3.12` on PATH) |
 | `--dry-run` | print each step, change nothing |
@@ -33,11 +34,11 @@ It wraps `.venv/bin/newsfeeder` (override with env `NEWSFEEDER_BIN`); `--home` /
 program's own: `NEWSFEEDER_HOME` or `~/.newsfeeder`, instance `default`). Mechanism here, politics yours: **nothing is a default**.
 With no flags and `--non-interactive` it changes nothing and prints the status.
 
-Storage backend flags (SQLite is the default; PostgreSQL is optional and needs `./install.sh --with-postgres`):
+Storage backend flags (PostgreSQL is the default; SQLite is an explicit opt-in):
 
 | Flag | Effect |
 |---|---|
-| `--backend sqlite\|postgres` | `db use ...`, done **first** (settings are stored in the active backend). Not choosing leaves SQLite and writes nothing; `sqlite` is recorded explicitly |
+| `--backend sqlite\|postgres` | `db use ...`, done **first** (settings are stored in the active backend). Not choosing writes nothing (an instance without a saved connection string then fails with a message; one with an old `news.db` stays SQLite); `sqlite` is recorded explicitly |
 | `--pg-dsn-file PATH` | postgres: the connection string (one line) is read from this file and handed to the CLI on stdin, which saves it to `<home>/secrets/postgres-<instance>.dsn` (mode 600). Without it the saved one is used. Never printed, never on a command line |
 | `--pg-create-database` | postgres: `db prepare --create-database` (needs a role that may create databases) |
 | `--db-migrate` | `db migrate --from sqlite --to postgres` (verified copy; SQLite is kept; refused if PostgreSQL already has data) |
@@ -45,7 +46,7 @@ Storage backend flags (SQLite is the default; PostgreSQL is optional and needs `
 The `--pg-*` and `--db-migrate` flags need `--backend postgres`. The connection is tested (`db test`) before anything is switched; if it fails
 nothing else is changed. After switching, restart a running daemon. The final summary also shows `db status`.
 
-Interactive mode asks for the backend first (empty = skip, stays SQLite). If you answer `postgres` it asks for the connection string (hidden
+Interactive mode asks for the backend first (empty = skip). If you answer `postgres` it asks for the connection string (hidden
 input; empty = use the saved one, or skip the backend step), whether to create the database and whether to copy the SQLite data.
 
 Interactive mode (no `--non-interactive`) then asks, with plain prompts, for: contact e-mail, domains to allow, sources as `NAME:SECONDS`, symbols
@@ -79,7 +80,7 @@ Example (scripted, throwaway home):
 
 ## PostgreSQL by hand
 
-    ./install.sh --with-postgres
+    ./install.sh
     printf '%s\n' 'postgresql://USER:PASSWORD@HOST:5432/DBNAME' | .venv/bin/newsfeeder db use postgres --dsn-stdin
     .venv/bin/newsfeeder db migrate --from sqlite --to postgres      # optional: copy what SQLite holds
 

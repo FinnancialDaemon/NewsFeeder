@@ -6,11 +6,11 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: ./install.sh [--no-mcp] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
+Usage: ./install.sh [--no-mcp] [--no-postgres] [--with-postgres] [--with-tests] [--python PATH] [--dry-run] [-h]
 
   --no-mcp        skip requirements-mcp.lock and the [mcp] extra (the core runs without them)
-  --with-postgres also install requirements-postgres.lock and the [postgres] extra (psycopg 3), needed only to
-                  use PostgreSQL instead of SQLite; installs no server
+  --no-postgres   skip requirements-postgres.lock and the [postgres] extra (only if you will use SQLite explicitly)
+  --with-postgres accepted, does nothing: the PostgreSQL driver (psycopg 3) is installed by default; installs no server
   --with-tests    also install the [test] extra (pytest, respx)
   --python PATH   use this Python 3.12 interpreter to create .venv (default: python3.12 on PATH)
   --dry-run       print the steps without creating or installing anything
@@ -18,10 +18,11 @@ Usage: ./install.sh [--no-mcp] [--with-postgres] [--with-tests] [--python PATH] 
 USAGE
 }
 
-NO_MCP=0; WITH_PG=0; WITH_TESTS=0; DRY=0; PY=""
+NO_MCP=0; WITH_PG=1; WITH_TESTS=0; DRY=0; PY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-mcp) NO_MCP=1 ;;
+    --no-postgres) WITH_PG=0 ;;
     --with-postgres) WITH_PG=1 ;;
     --with-tests) WITH_TESTS=1 ;;
     --dry-run) DRY=1 ;;
@@ -105,6 +106,6 @@ say "done$([ "$DRY" = 1 ] && echo ' (dry run: nothing was changed)')."
 say "$([ "$DRY" = 1 ] && echo "would do" || echo "did"): $(IFS=';'; echo "${DID[*]-nothing}")"
 say "left alone: ${KEPT[*]-nothing}; system Python, other projects, your data home (~/.newsfeeder) and shell profile"
 [ "$NO_MCP" = 1 ] && say "mcp: skipped (--no-mcp); add later with: ./install.sh"
-[ "$WITH_PG" = 0 ] && say "PostgreSQL driver: not installed (use --with-postgres; SQLite needs nothing)"
+[ "$WITH_PG" = 0 ] && say "PostgreSQL driver: not installed (--no-postgres); PostgreSQL is the default backend, so choose SQLite explicitly: newsfeeder db use sqlite"
 say ""
 say "next step: ./setup.sh"

@@ -16,6 +16,7 @@ def temp_home(tmp_path, monkeypatch):
     monkeypatch.setenv("NEWSFEEDER_HOME", str(home))
     for var in ("NEWSFEEDER_PORT", "NEWSFEEDER_INSTANCE", "NEWSFEEDER_CONTACT", "NEWSFEEDER_DB_URL"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NEWSFEEDER_DB_URL", "sqlite")      # the default backend is PostgreSQL; fast unit tests opt in to SQLite
     return home
 
 

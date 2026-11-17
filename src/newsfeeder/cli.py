@@ -13,6 +13,7 @@
     crawl once                                       (every enabled source now; the daemon does this on a schedule)
     news [SYMBOL] [--window W | --since ISO] [--until ISO] [--source S] [--list NAME] [--market-wide] [--limit N]
     sink set --url URL --token-file PATH|off [--discard]|status|test   (event sink, default off)
+    market show|set [--tz --open --close --lead-minutes --offhours-interval]|holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset   (market clock)
     status
     db status|use sqlite|postgres|test|prepare|migrate   (storage backend: SQLite default, optional PostgreSQL)
     tokens create NAME [--ttl 30d]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
@@ -33,7 +34,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from newsfeeder import config, daemon, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
+from newsfeeder import config, daemon, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError
@@ -76,13 +77,15 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _lists(args, store, out)
             if cmd == "contact":
                 return _contact(args, store, out)
+            if cmd == "market":
+                return _market(args, store, clock, out)
             if cmd == "sink":
                 return _sink(args, store, out)
             if cmd == "crawl":
                 return _crawl(store, clock, fetcher, out)
             if cmd == "news":
                 return _news(args, store, out)
-            return _status(instance, store, out)
+            return _status(instance, store, clock, out)
         finally:
             store.close()
     except (NewsFeederError, ValueError) as e:
@@ -337,6 +340,54 @@ def _contact(args, store, out):
     return 0
 
 
+# ---- market clock (user state in news.db; defaults are labelled examples; same commands as the DataFeeder) --------
+def _market(args, store, clock, out):
+    cmd = args.market_cmd
+    kw = {"actor": ACTOR}
+    if cmd == "show":
+        _market_show(store, clock, out)
+        return 0
+    if cmd == "set":
+        changes = {"tz": args.tz, "open": args.open, "close": args.close, "lead_minutes": args.lead_minutes,
+                   "offhours_interval_s": args.offhours_interval}
+        if all(v is None for v in changes.values()):
+            out("error: nothing to change; give --tz, --open, --close, --lead-minutes or --offhours-interval")
+            return 2
+        market_clock.set_clock(store, changes, reason="market set " + " ".join(k for k, v in changes.items() if v is not None), **kw)
+        _market_show(store, clock, out)
+        return 0
+    hcmd = args.holidays_cmd
+    if hcmd in ("list", "examples"):
+        items = market_clock.stored_holidays(store) if hcmd == "list" else list(market_clock.EXAMPLE_HOLIDAYS)
+        label = "stored list" if hcmd == "list" and market_clock.holidays_stored(store) else f"{EXAMPLE_LABEL}; check against the exchange"
+        out(f"holidays and early closes ({label}):" if hcmd == "list" else f"shipped holidays ({EXAMPLE_LABEL}); the first add/rm copies them into your list")
+        for h in items:
+            out(f"  {h.day}  " + ("closed" if h.kind == "closed" else f"early close {h.close}") + (f"  {h.name}" if h.name else ""))
+        return 0
+    if hcmd == "add":
+        h = market_clock.add_holiday(store, args.date, args.kind, args.close, args.name or "", reason=f"market holidays add {args.date}", **kw)
+        out(f"{h.day}: " + ("closed" if h.kind == "closed" else f"early close at {h.close}"))
+    elif hcmd == "rm":
+        market_clock.remove_holiday(store, args.date, reason=f"market holidays rm {args.date}", **kw)
+        out(f"{args.date}: removed")
+    else:
+        market_clock.reset_holidays(store, reason="market holidays reset", **kw)
+        out(f"stored holiday list dropped; the shipped examples apply again ({EXAMPLE_LABEL})")
+    return 0
+
+
+def _market_show(store, clock, out):
+    m, src = market_clock.load(store), market_clock.sources(store)
+    mark = lambda k: "" if src[market_clock.__dict__[k]] == "stored" else f"  ({EXAMPLE_LABEL})"
+    ph, change = market_clock.phase(clock.now(), m)
+    z = market_clock.ZoneInfo(m.tz)
+    out(f"market zone {m.tz}{mark('TZ_KEY')}: session {m.open}-{m.close}{mark('OPEN_KEY') or mark('CLOSE_KEY')}")
+    out(f"  standard speed from {m.lead_minutes} min before the open{mark('LEAD_KEY')}")
+    out(f"  off hours: sources run at most every {int(m.offhours_interval_s)}s{mark('OFFHOURS_KEY')} (news is never paused)")
+    out(f"now: {ph}; next change to {'offhours' if ph == market_clock.STANDARD else 'standard'} at "
+        f"{change.astimezone(z):%Y-%m-%d %H:%M %Z}  (local {clock.now().astimezone(z):%Y-%m-%d %H:%M %Z})")
+
+
 # ---- crawl, news, status --------------------------------------------------------------------------------------
 def _crawl(store, clock, fetcher, out):
     from newsfeeder.crawler import Crawler            # lazy: the crawler pulls in the HTTP client
@@ -392,18 +443,23 @@ def _news(args, store, out):
     return 0
 
 
-def _status(instance, store, out):
+def _status(instance, store, clock, out):
     sources = settings.stored_sources(store)
     enabled = sorted(s["name"] for s in sources if s.get("enabled"))
     counts = store.source_counts()
     health = {h["source"]: h for h in store.source_health()}
-    out(f"{'news.db' if store.kind == 'sqlite' else 'news (postgres)'}: {sum(counts.values())} items; enabled sources: {', '.join(enabled) or 'none'}")
+    out(f"storage: {'sqlite (news.db)' if store.kind == 'sqlite' else 'postgres'}; {sum(counts.values())} items; enabled sources: {', '.join(enabled) or 'none'}")
     for name in sorted(set(counts) | set(health) | {s['name'] for s in sources}):
         h = health.get(name)
         state = "-" if h is None else ("ok" if h["ok"] else f"FAILING x{h['consecutive_failures']}")
         out(f"  {name:16} {counts.get(name, 0):>6} items  {state:12} {(h or {}).get('at', '')[:19]}  {(h or {}).get('detail') or ''}")
     if resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[1] == "placeholder":
         out("WARN: no contact set; SEC refuses agents without one: newsfeeder contact set EMAIL")
+    m = market_clock.load(store)
+    ph, change = market_clock.phase(clock.now(), m)
+    out(f"market: {ph}, next change to {'offhours' if ph == market_clock.STANDARD else 'standard'} at "
+        f"{change.astimezone(market_clock.ZoneInfo(m.tz)):%a %H:%M %Z}; "
+        f"off hours sources run at most every {int(m.offhours_interval_s)}s")
     pid = daemon.read_pid(instance)
     out(f"daemon: running (pid {pid}, port {instance.port})" if pid else "daemon: not running (newsfeeder start)")
     return 0
@@ -635,11 +691,30 @@ def build_parser():
     skf.add_argument("--discard", action="store_true", help="also delete the facts still queued")
     sks.add_parser("status", help="settings and outbox counters (no secrets)")
     sks.add_parser("test", help="check the receiver and the token without publishing anything")
+    mk = fs.add_parser("market", help="market clock: standard speed in the trading window, slower off hours (news is never paused)")
+    mks = mk.add_subparsers(dest="market_cmd", required=True)
+    mks.add_parser("show", help="settings, current phase and next change")
+    ms = mks.add_parser("set", help="change any of the values (validated first)")
+    ms.add_argument("--tz", help="IANA zone of the market, e.g. America/New_York (DST-aware)")
+    ms.add_argument("--open", help="session open, HH:MM in that zone")
+    ms.add_argument("--close", help="session close, HH:MM in that zone")
+    ms.add_argument("--lead-minutes", type=int, help="minutes before open when standard speed resumes")
+    ms.add_argument("--offhours-interval", type=float, help="seconds between fetches off hours (never faster than a source's own)")
+    mh = mks.add_parser("holidays", help="full holidays and early closes").add_subparsers(dest="holidays_cmd", required=True)
+    mh.add_parser("list", help="the list in force")
+    mh.add_parser("examples", help="the shipped list")
+    mha = mh.add_parser("add", help="add or replace a date (the first change copies the shipped examples into your list)")
+    mha.add_argument("date", help="YYYY-MM-DD")
+    mha.add_argument("--kind", required=True, choices=["closed", "early"])
+    mha.add_argument("--close", help="early close time HH:MM (for --kind early)")
+    mha.add_argument("--name")
+    mh.add_parser("rm", help="remove a date").add_argument("date")
+    mh.add_parser("reset", help="drop your list; the shipped examples apply again")
     fs.add_parser("status", help="item counts, source health, daemon state")
     m = fs.add_parser("mcp", help="MCP tool server on stdio for agents (read-only, needs the [mcp] extra)")
     m.add_argument("--token-file", default=None, help="file holding one API token (default: <home>/secrets/mcp.token)")
     m.add_argument("--api-url", default=None, help="REST base URL (default: http://127.0.0.1:<instance port>)")
-    db = fs.add_parser("db", help="storage backend: SQLite (default) or PostgreSQL; status, switch, copy").add_subparsers(dest="db_cmd", required=True)
+    db = fs.add_parser("db", help="storage backend: PostgreSQL (default) or SQLite; status, switch, copy").add_subparsers(dest="db_cmd", required=True)
     db.add_parser("status", help="the active backend and where the choice comes from (never the password)")
     du = db.add_parser("use", help="switch backend; takes effect on the next daemon/API/MCP start")
     du.add_argument("backend", choices=list(dbconfig.KINDS))
@@ -684,4 +759,11 @@ def main(argv=None, out=lambda text="": print(text, flush=True), *, clock=None, 
         return 1
     if args.cmd in (None, "run"):
         return daemon.run_with_pidfile(instance, out)
-    return run(args, instance, out=out, clock=clock, fetcher=fetcher)
+    try:
+        return run(args, instance, out=out, clock=clock, fetcher=fetcher)
+    except BrokenPipeError:        # output piped to `head` and the reader left: stop quietly, no traceback
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())     # so the flush at exit cannot fail either
+        except (OSError, ValueError, AttributeError):
+            pass
+        return 0

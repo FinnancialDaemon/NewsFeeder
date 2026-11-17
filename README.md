@@ -1,7 +1,7 @@
 # NewsFeeder
 
 A standalone service for financial news: it crawls the sources you enable, stores every item (time, source, link,
-tickers) in its own SQLite database and serves it over a small **read-only REST API** and, for agents, an **MCP server with a skill**.
+tickers) in its own PostgreSQL database (SQLite is an explicit opt-in) and serves it over a small **read-only REST API** and, for agents, an **MCP server with a skill**.
 
 **That is all it does.** No sentiment score, no analysis of financial data, no charts, no hourly or daily reviews, no
 prices. The planned layout is three separate projects:
@@ -44,11 +44,24 @@ Options (also as env vars): `--home` / `NEWSFEEDER_HOME` (default `~/.newsfeeder
 `NEWSFEEDER_INSTANCE` (default `default`), `--port` / `NEWSFEEDER_PORT` (default 8701; 8801 for instance `live`).
 `python -m newsfeeder --instance paper --home DIR --port N` runs the daemon in the foreground.
 
-## Optional PostgreSQL backend
+## Storage backend
 
-SQLite (`news.db`) is the default and needs nothing. To use PostgreSQL instead (one backend per instance, never both):
-`./install.sh --with-postgres`, then `newsfeeder db use postgres --dsn-stdin` (connection string on stdin, kept in
-`<home>/secrets/`, mode 600, never printed) and optionally `newsfeeder db migrate --from sqlite --to postgres`.
+PostgreSQL is the default (`./install.sh` installs the driver; the server is yours). A new instance needs a connection string, or commands fail
+with a message saying so (no silent fallback): `newsfeeder db use postgres --dsn-stdin` (string on stdin, kept in `<home>/secrets/`, mode 600,
+never printed). SQLite (`news.db`, needs nothing) is an explicit opt-in: `newsfeeder db use sqlite`. An existing instance that already has a
+`news.db` keeps working as SQLite; copy it with `newsfeeder db migrate --from sqlite --to postgres`. One backend per instance, never both.
+
+## Market clock and cadence
+
+News is never paused. In the standard window (open minus lead until close, weekdays, not holidays, in the market's time zone, DST-aware)
+each source uses its own interval; outside it every source uses the off-hours interval (never faster than its own). `newsfeeder market show|set
+[--tz --open --close --lead-minutes --offhours-interval]` and `newsfeeder market holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset` (same commands, setting names and holiday JSON as the DataFeeder);
+`newsfeeder status` shows the phase. Defaults (example, not a recommendation): America/New_York, 09:30-16:00, 60 min lead, 3600 s off hours,
+NYSE 2026-2027 holidays and 13:00 early closes (check them against the exchange calendar). Settings are stored in the database as `market.tz`, `market.open`, `market.close`, `market.lead_minutes`, `market.offhours_interval_s`, `market.holidays` (entries `{day, kind, close, name}`); values under the old `market_*` keys are still read.
+
+## Contact
+
+The SEC contact address is not set by default, on purpose: set your own with `newsfeeder contact set EMAIL`.
 See `docs/feeds.md` and `docs/install.md`.
 
 ## Docs
