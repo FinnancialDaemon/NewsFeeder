@@ -123,6 +123,51 @@ class RssAdapter(Adapter):
         return parse_rss_items(text, source)
 
 
+_ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def _atom_link(entry) -> str:
+    """The entry's alternate link (or the first one with an href)."""
+    links = [(l.get("rel", "alternate"), (l.get("href") or "").strip()) for l in entry.iterfind(f"{_ATOM}link")]
+    for rel, href in links:
+        if rel == "alternate" and _http_url(href):
+            return href
+    return next((href for _, href in links if _http_url(href)), "")
+
+
+def parse_atom_items(text: str, source: str) -> list[RawItem]:
+    """Atom 1.0 -> items. Same rules as RSS: no title or no http(s) link drops the entry; no parsable time keeps it undated."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        raise FeedError(f"{source}: unreadable feed") from e
+    if root.tag != f"{_ATOM}feed":
+        raise FeedError(f"{source}: not an Atom feed")
+    out = []
+    for e in root.iterfind(f"{_ATOM}entry"):
+        link = _atom_link(e)
+        title = clean_text("".join(e.find(f"{_ATOM}title").itertext()) if e.find(f"{_ATOM}title") is not None else "", MAX_TITLE)
+        if not title or not link:
+            continue
+        body = next(("".join(c.itertext()) for c in (e.find(f"{_ATOM}summary"), e.find(f"{_ATOM}content")) if c is not None), "")
+        when = _dt(e.findtext(f"{_ATOM}published") or e.findtext(f"{_ATOM}updated"))
+        out.append(RawItem(source, link, title, clean_text(body, MAX_BODY), when, "UTC" if when else None))
+    return out
+
+
+class AtomAdapter(Adapter):
+    """params: url (required). One Atom feed, no ticker metadata (tagging by the watchlist match happens later)."""
+
+    def requests(self, params, symbols):
+        url = params.get("url")
+        if not _http_url(url):
+            raise FeedError("atom source needs an http(s) url")
+        return [Request(url)]
+
+    def parse(self, request, text, source):
+        return parse_atom_items(text, source)
+
+
 class CompanyRssAdapter(Adapter):
     """params: url_template with {symbol} (e.g. a company investor-relations feed). One request per watchlist symbol."""
     per_symbol = True
@@ -145,13 +190,25 @@ class YahooRssAdapter(CompanyRssAdapter):
         return [Request(base, {"s": check_symbol(s), "region": "US", "lang": "en-US"}, symbol=check_symbol(s)) for s in symbols]
 
 
+def edgar_count(value) -> str:
+    """The SEC rejects any other `count` with HTTP 400 (allowed: 10, 20, ... 100, 500): round up to a multiple of 10, cap at 100."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = 20
+    return str(min(100, max(10, -(-n // 10) * 10)))
+
+
 class SecEdgarAdapter(Adapter):
-    """SEC filings Atom feed per watchlist symbol. Funds have no filings feed and are not requested."""
+    """SEC filings Atom feed per watchlist symbol. Funds have no filings feed and are not requested.
+
+    params: count (default 20; rounded up to a multiple of 10, because the SEC answers HTTP 400 to any other value), type.
+    """
     per_symbol = True
 
     def requests(self, params, symbols):
         return [Request(EDGAR, {"action": "getcompany", "CIK": check_symbol(s), "type": params.get("type", ""),
-                                "count": str(params.get("count", 15)), "output": "atom"}, symbol=check_symbol(s))
+                                "count": edgar_count(params.get("count", 20)), "output": "atom"}, symbol=check_symbol(s))
                 for s in symbols if check_symbol(s) not in NO_FILINGS]
 
     def parse(self, request, text, source):
@@ -208,7 +265,7 @@ class FinnhubAdapter(Adapter):
         return out
 
 
-ADAPTERS = {"rss": RssAdapter, "company_rss": CompanyRssAdapter, "yahoo_rss": YahooRssAdapter,
+ADAPTERS = {"rss": RssAdapter, "atom": AtomAdapter, "company_rss": CompanyRssAdapter, "yahoo_rss": YahooRssAdapter,
             "sec_edgar": SecEdgarAdapter, "finnhub": FinnhubAdapter}
 
 # Example, not a recommendation. None is enabled until the user adopts it (`newsfeeder sources enable`).
@@ -225,12 +282,21 @@ EXAMPLE_SOURCES = [
     {"name": "fxstreet", "adapter": "rss", "params": {"url": "https://www.fxstreet.com/rss/news"}, "interval_s": 900},
     {"name": "oilprice", "adapter": "rss", "params": {"url": "https://oilprice.com/rss/main"}, "interval_s": 1800},
     {"name": "cointelegraph", "adapter": "rss", "params": {"url": "https://cointelegraph.com/rss"}, "interval_s": 900},
+    {"name": "sec_litigation", "adapter": "rss", "params": {"url": "https://www.sec.gov/enforcement-litigation/litigation-releases/rss"}, "interval_s": 3600},
+    {"name": "sec_current_8k", "adapter": "atom", "params": {"url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&count=100&output=atom"}, "interval_s": 900},   # every filer, not only the watchlist
+    {"name": "bea_releases", "adapter": "rss", "params": {"url": "https://apps.bea.gov/rss/rss.xml"}, "interval_s": 3600},
+    {"name": "census_indicators", "adapter": "rss", "params": {"url": "https://www.census.gov/economic-indicators/indicator.xml"}, "interval_s": 3600},
+    {"name": "cftc_press", "adapter": "rss", "params": {"url": "https://www.cftc.gov/RSS/RSSGP/rssgp.xml"}, "interval_s": 3600},
+    {"name": "finra_notices", "adapter": "rss", "params": {"url": "https://www.finra.org/rules-guidance/notices/rss"}, "interval_s": 3600},
+    {"name": "nasdaq_trader_news", "adapter": "rss", "params": {"url": "https://www.nasdaqtrader.com/rss.aspx?feed=currentheadlines&categorylist=2,6,7"}, "interval_s": 1800},
+    {"name": "bls_cpi", "adapter": "atom", "params": {"url": "https://www.bls.gov/feed/cpi.rss"}, "interval_s": 3600},
     {"name": "yahoo_rss", "adapter": "yahoo_rss", "params": {}, "interval_s": 900},
     {"name": "finnhub", "adapter": "finnhub", "params": {"days": 2}, "interval_s": 900},
 ]
 EXAMPLE_ALLOWED_DOMAINS = ["www.sec.gov", "www.federalreserve.gov", "home.treasury.gov", "feeds.finance.yahoo.com", "finnhub.io",
                            "www.ecb.europa.eu", "search.cnbc.com", "feeds.content.dowjones.io", "www.fxstreet.com", "oilprice.com",
-                           "cointelegraph.com"]
+                           "cointelegraph.com", "apps.bea.gov", "www.census.gov", "www.cftc.gov", "www.finra.org",
+                           "www.nasdaqtrader.com", "www.bls.gov"]
 
 
 def make_adapter(name: str, **kw) -> Adapter:
