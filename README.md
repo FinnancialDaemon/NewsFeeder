@@ -22,6 +22,10 @@ NewsFeeder imports nothing from the trading system (a test enforces it) and call
     ./setup.sh --non-interactive --contact you@example.com --allow-domain www.federalreserve.gov \
         --enable-source fed_press:900 --watch NVDA:Nvidia --create-token --start --register-mcp
 
+Pick several shipped example sources at once (names, numbers, ranges or `all`; the interval is yours) and allow their hosts:
+
+    ./setup.sh --non-interactive --enable-sources sec_press,fed_monetary,bls_cpi:900 --allow-source-domains
+
 The same steps by hand, with the command line the scripts wrap:
 
     newsfeeder contact set you@example.com    # SEC refuses agents without a contact

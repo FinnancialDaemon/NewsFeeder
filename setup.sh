@@ -22,6 +22,11 @@ Usage: ./setup.sh [options]
   --contact EMAIL         your e-mail, sent to SEC in the User-Agent
   --allow-domain HOST     allow the crawler to fetch HOST (repeatable)
   --enable-source NAME:SECONDS   enable a source with your interval (repeatable; see: newsfeeder sources list)
+  --enable-sources LIST:SECONDS  enable several shipped example sources at one interval, LIST = names and/or numbers from
+                          'newsfeeder sources examples', comma-separated, or 'all' (every example that needs no key or url).
+                          Repeatable. Interactive mode shows the same numbered menu
+  --allow-source-domains  also allow the host of every source chosen with --enable-sources or the menu (the crawler fetches
+                          only allowed hosts); the hosts are printed before anything changes
   --watch SYMBOL[:Name]   watch a symbol, optionally with a company name (repeatable)
   --token-file PATH       create a reader API token (name from --token-name) in this new file, mode 600
   --create-token          same, at <home>/secrets/<token-name>.token
@@ -38,6 +43,7 @@ HOME_ARG=""; INSTANCE_ARG=""; NONINT=0; CONTACT=""; TOKEN_FILE=""; CREATE_TOKEN=
 START=0; CRAWL=0; REG=0; REG_RUN=0
 BACKEND=""; PG_DSN_FILE=""; PG_DSN=""; PG_CREATE=0; PG_MIGRATE=0
 DOMAINS=(); SOURCES=(); WATCH=()
+PICKS=(); ALLOW_SRC=0
 
 need() { [ $# -ge 2 ] || { echo "error: $1 needs a value" >&2; exit 2; }; }
 while [ $# -gt 0 ]; do
@@ -52,6 +58,8 @@ while [ $# -gt 0 ]; do
     --contact) need "$@"; CONTACT="$2"; shift ;;
     --allow-domain) need "$@"; DOMAINS+=("$2"); shift ;;
     --enable-source) need "$@"; SOURCES+=("$2"); shift ;;
+    --enable-sources) need "$@"; PICKS+=("$2"); shift ;;
+    --allow-source-domains) ALLOW_SRC=1 ;;
     --watch) need "$@"; WATCH+=("$2"); shift ;;
     --token-file) need "$@"; TOKEN_FILE="$2"; shift ;;
     --create-token) CREATE_TOKEN=1 ;;
@@ -141,6 +149,72 @@ ask_secret() {   # like ask, but the typed text is not echoed (a connection stri
 }
 yes_no() { ask "$1 [y/N]:"; [[ "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]; }
 
+# ---- the shipped example sources as a selectable list (`newsfeeder sources examples`; a label, never a default) ----
+EX_NAME=(); EX_HOST=(); EX_SECS=(); EX_NEEDS=()
+load_examples() {
+  if [ ${#EX_NAME[@]} -gt 0 ]; then return 0; fi
+  local n a h i k
+  while IFS=$'\t' read -r n a h i k; do
+    case "$n" in ""|"#"*) continue ;; esac
+    EX_NAME+=("$n"); EX_HOST+=("$h"); EX_SECS+=("$i"); EX_NEEDS+=("$k")
+  done < <(nf sources examples 2>/dev/null)
+  [ ${#EX_NAME[@]} -gt 0 ] || { echo "error: could not read the shipped example sources ('newsfeeder sources examples')" >&2; return 1; }
+}
+show_examples() {
+  local i note
+  echo "Shipped example sources (example, not a recommendation; none is enabled until you choose it):"
+  for ((i=0; i<${#EX_NAME[@]}; i++)); do
+    note=""
+    [ "${EX_NEEDS[$i]}" = key ] && note="  [needs your API key file]"
+    [ "${EX_NEEDS[$i]}" = template ] && note="  [needs a url template you supply]"
+    printf '  %2d) %-22s %-28s example every %ss%s\n' $((i + 1)) "${EX_NAME[$i]}" "${EX_HOST[$i]}" "${EX_SECS[$i]}" "$note"
+  done
+}
+# resolve_picks LIST: names, numbers, ranges (3-6) or 'all' (every example that needs nothing) -> RESOLVED (indexes); 1 on a bad item
+RESOLVED=()
+resolve_picks() {
+  local tok a b i j found
+  RESOLVED=()
+  for tok in $(printf '%s' "$1" | tr ',' ' '); do
+    if [ "$tok" = all ]; then
+      for ((i=0; i<${#EX_NAME[@]}; i++)); do if [ "${EX_NEEDS[$i]}" = "-" ]; then RESOLVED+=("$i"); fi; done
+    elif [[ "$tok" =~ ^[0-9]+$ ]]; then
+      [ "$tok" -ge 1 ] && [ "$tok" -le ${#EX_NAME[@]} ] || { echo "error: no example number $tok (1-${#EX_NAME[@]})" >&2; return 1; }
+      RESOLVED+=("$((tok - 1))")
+    elif [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"
+      [ "$a" -ge 1 ] && [ "$b" -ge "$a" ] && [ "$b" -le ${#EX_NAME[@]} ] || { echo "error: bad range '$tok' (1-${#EX_NAME[@]})" >&2; return 1; }
+      for ((i=a; i<=b; i++)); do RESOLVED+=("$((i - 1))"); done
+    else
+      found=-1
+      for ((i=0; i<${#EX_NAME[@]}; i++)); do [ "${EX_NAME[$i]}" = "$tok" ] && found=$i; done
+      [ "$found" -ge 0 ] || { echo "error: no example source named '$tok'" >&2; return 1; }
+      RESOLVED+=("$found")
+    fi
+  done
+  return 0
+}
+# add_picks SECONDS: SOURCES gets NAME:SECONDS, and DOMAINS the hosts when asked (ALLOW_SRC=1); each at most once
+add_picks() {
+  local i j have h
+  for i in ${RESOLVED[@]+"${RESOLVED[@]}"}; do
+    have=0; for j in ${SOURCES[@]+"${SOURCES[@]}"}; do [ "${j%%:*}" = "${EX_NAME[$i]}" ] && have=1; done
+    if [ "$have" = 0 ]; then SOURCES+=("${EX_NAME[$i]}:$1"); fi
+    h="${EX_HOST[$i]}"
+    if [ "$ALLOW_SRC" = 1 ] && [ "$h" != "-" ]; then
+      have=0; for j in ${DOMAINS[@]+"${DOMAINS[@]}"}; do [ "$j" = "$h" ] && have=1; done
+      if [ "$have" = 0 ]; then DOMAINS+=("$h"); fi
+    fi
+  done
+}
+# flags: --enable-sources LIST:SECONDS
+for p in ${PICKS[@]+"${PICKS[@]}"}; do
+  [[ "$p" == *:* ]] || { echo "error: give LIST:SECONDS, for example fed_monetary,sec_press:900 (got '$p')" >&2; echo "setup stopped: nothing was changed." >&2; exit 2; }
+  load_examples || exit 2
+  resolve_picks "${p%:*}" && check_source "x:${p##*:}" || { echo "setup stopped: nothing was changed." >&2; exit 2; }
+  add_picks "${p##*:}"
+done
+
 if [ "$NONINT" = 0 ]; then
   echo "NewsFeeder setup. Nothing is a default: an empty answer skips a step. Re-run any time."
   echo "(data home: $HOME_DIR; instance: ${INSTANCE_ARG:-default})"
@@ -167,14 +241,36 @@ if [ "$NONINT" = 0 ]; then
       if check_contact "$ANSWER"; then CONTACT="$ANSWER"; break; fi
     done
   fi
-  if [ ${#DOMAINS[@]} -eq 0 ] && [ ${#SOURCES[@]} -eq 0 ]; then
+  if [ ${#DOMAINS[@]} -eq 0 ] && [ ${#SOURCES[@]} -eq 0 ] && [ ${#PICKS[@]} -eq 0 ]; then
     echo
-    echo "Shipped examples (example, not a recommendation):"
-    nf sources list || true
+    if load_examples; then
+      show_examples
+      echo
+      while :; do
+        ask "Sources to enable: numbers, ranges, names or 'all' (every one that needs no key), comma-separated (empty = none):"
+        [ -z "$ANSWER" ] && break
+        if resolve_picks "$ANSWER" && [ ${#RESOLVED[@]} -gt 0 ]; then
+          while :; do
+            ask "Check them every how many seconds? One positive number, your choice (empty = cancel this pick):"
+            [ -z "$ANSWER" ] && break
+            if check_source "x:$ANSWER"; then
+              secs="$ANSWER"
+              hosts=""; for i in ${RESOLVED[@]+"${RESOLVED[@]}"}; do [ "${EX_HOST[$i]}" != "-" ] && hosts="$hosts ${EX_HOST[$i]}"; done
+              hosts="$(printf '%s\n' $hosts | sort -u | tr '\n' ' ')"
+              echo "These sources fetch from: ${hosts:-(nothing yet)}"
+              yes_no "Also allow those hosts in the crawler's allow-list?" && ALLOW_SRC=1
+              add_picks "$secs"
+              break
+            fi
+          done
+          break
+        fi
+      done
+    fi
+    echo
     nf domains list || true
-    echo
-    ask_list DOMAINS check_host "Domain to allow, one per line (empty = done):"
-    ask_list SOURCES check_source "Source to enable as NAME:SECONDS, one per line (empty = done):"
+    ask_list DOMAINS check_host "Another domain to allow, one per line (empty = done):"
+    ask_list SOURCES check_source "Another source as NAME:SECONDS (your own interval for one source), one per line (empty = done):"
   fi
   if [ ${#WATCH[@]} -eq 0 ]; then
     echo
@@ -225,7 +321,9 @@ if [ -n "$TOKEN_FILE$([ "$CREATE_TOKEN" = 1 ] && echo x)" ]; then
   [[ "$TOKEN_NAME" =~ $TNAME_RE ]] || { echo "error: bad token name '$TOKEN_NAME'" >&2; BAD=1; }
 fi
 if [ ${#SOURCES[@]} -gt 0 ]; then
-  KNOWN="$(nf sources list | sed -nE 's/^ *([a-z][a-z0-9_-]*) +[a-z0-9_]+ +(enabled|disabled|example) .*/\1/p')"
+  # the shipped examples need no database (so this works before --backend has been applied); stored sources are added when readable
+  KNOWN="$({ nf sources examples 2>/dev/null | sed -nE 's/^([a-z][a-z0-9_-]*)\t.*/\1/p'
+            nf sources list 2>/dev/null | sed -nE 's/^ *([a-z][a-z0-9_-]*) +[a-z0-9_]+ +(enabled|disabled|example) .*/\1/p'; } || true)"
   for s in ${SOURCES[@]+"${SOURCES[@]}"}; do
     printf '%s\n' "$KNOWN" | grep -qx -- "${s%%:*}" || { echo "error: unknown source '${s%%:*}'; known: $(echo $KNOWN)" >&2; BAD=1; }
   done

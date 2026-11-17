@@ -206,3 +206,17 @@ def test_tokens_create_file_writes_mode_600_and_prints_no_token(inst):
     assert path.read_text().strip() == token
     code, out = cli(inst, "tokens", "list")
     assert "mcp " in out and "mcp2" not in out
+
+
+def test_sources_examples_is_tab_separated_needs_no_database_and_matches_the_shipped_list(tmp_path, capsys):
+    """setup.sh reads this list before any backend exists, so it must not open a store."""
+    lines = []
+    args = news_cli.build_parser().parse_args(["sources", "examples"])
+    code = news_cli.run(args, get_instance("t", tmp_path / "nohome"), out=lines.append)
+    assert code == 0 and lines[0].startswith("#") and "example, not a recommendation" in lines[0]
+    rows = [l.split("\t") for l in lines[1:]]
+    assert [r[0] for r in rows] == [e["name"] for e in news_sources.EXAMPLE_SOURCES] and all(len(r) == 5 for r in rows)
+    by = {r[0]: r for r in rows}
+    assert by["sec_press"][2] == "www.sec.gov" and by["sec_edgar"][2] == "www.sec.gov" and by["company_ir"][2] == "-"
+    assert by["finnhub"][4] == "key" and by["company_ir"][4] == "template" and by["bls_cpi"][4] == "-"
+    assert not (tmp_path / "nohome").exists()

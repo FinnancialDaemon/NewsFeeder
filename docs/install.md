@@ -27,7 +27,7 @@ A second run recreates nothing; it re-runs the (idempotent) pip installs. `--no-
 
     ./setup.sh [--home DIR] [--instance NAME] [--non-interactive] [--contact EMAIL] [--allow-domain HOST]...
                [--backend sqlite|postgres] [--pg-dsn-file PATH] [--pg-create-database] [--db-migrate]
-               [--enable-source NAME:SECONDS]... [--watch SYMBOL[:Name]]... [--token-file PATH | --create-token]
+               [--enable-source NAME:SECONDS]... [--enable-sources LIST:SECONDS]... [--allow-source-domains] [--watch SYMBOL[:Name]]... [--token-file PATH | --create-token]
                [--token-name NAME] [--start] [--crawl-once] [--register-mcp] [--register-mcp-run]
 
 It wraps `.venv/bin/newsfeeder` (override with env `NEWSFEEDER_BIN`); `--home` / `--instance` are passed to every call (default: the
@@ -46,10 +46,25 @@ Storage backend flags (PostgreSQL is the default; SQLite is an explicit opt-in):
 The `--pg-*` and `--db-migrate` flags need `--backend postgres`. The connection is tested (`db test`) before anything is switched; if it fails
 nothing else is changed. After switching, restart a running daemon. The final summary also shows `db status`.
 
+Choosing sources (the shipped examples are a menu, never a default):
+
+| Flag | Effect |
+|---|---|
+| `--enable-source NAME:SECONDS` | one source with its own interval (repeatable) |
+| `--enable-sources LIST:SECONDS` | several shipped examples at one interval. `LIST` is comma-separated names, numbers or ranges from `newsfeeder sources examples` (for example `sec_press,fed_monetary,12-14:900`), or `all` = every example that needs no key or url (so not `finnhub` or `company_ir`). Repeatable |
+| `--allow-source-domains` | also allow the host of every source chosen with `--enable-sources` or the menu (the crawler fetches only allowed hosts). Without it no host is allowed for you; `--allow-domain` stays the explicit way |
+
+`newsfeeder sources examples` prints the shipped list as tab-separated lines (name, adapter, host, example interval, needs); it reads no database,
+so it works before a backend exists. In interactive mode the wizard prints it as a numbered menu, asks which to enable (numbers, ranges, names or
+`all`), asks for the interval (a number you choose; there is no default), shows the hosts those sources fetch from and asks whether to allow them,
+then still offers extra domains and per-source `NAME:SECONDS` entries. Every item is checked before the first change; one bad item aborts with
+"nothing was changed". The interval you give is the one used during the market's standard session; off hours the market clock caps it
+(`newsfeeder market show`).
+
 Interactive mode asks for the backend first (empty = skip). If you answer `postgres` it asks for the connection string (hidden
 input; empty = use the saved one, or skip the backend step), whether to create the database and whether to copy the SQLite data.
 
-Interactive mode (no `--non-interactive`) then asks, with plain prompts, for: contact e-mail, domains to allow, sources as `NAME:SECONDS`, symbols
+Interactive mode (no `--non-interactive`) then asks, with plain prompts, for: contact e-mail, the example-source menu, other domains to allow, other sources as `NAME:SECONDS`, symbols
 to watch (`SYMBOL` or `SYMBOL:Company name`), a token file, and whether to start the daemon, crawl once, and show the MCP registration command.
 It first prints the shipped sources and domains, labelled "example, not a recommendation". An empty answer skips the step; an invalid answer
 is explained and asked again. Flags given on the command line are not asked again (a question is skipped when its flag is present).

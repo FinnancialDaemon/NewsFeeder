@@ -299,6 +299,26 @@ EXAMPLE_ALLOWED_DOMAINS = ["www.sec.gov", "www.federalreserve.gov", "home.treasu
                            "www.nasdaqtrader.com", "www.bls.gov"]
 
 
+_ADAPTER_HOSTS = {"sec_edgar": "www.sec.gov", "yahoo_rss": "feeds.finance.yahoo.com", "finnhub": "finnhub.io"}
+
+
+def example_host(entry: dict) -> str | None:
+    """The one host an example source fetches, or None when the user supplies it (a url template)."""
+    url = (entry.get("params") or {}).get("url")
+    if url:
+        return (urlsplit(url).hostname or "").lower() or None
+    return _ADAPTER_HOSTS.get(entry["adapter"])
+
+
+def example_needs(entry: dict) -> str | None:
+    """What the user must still supply before the source works: 'key' (an API key file), 'template' (a url) or None."""
+    if entry["adapter"] == "finnhub":
+        return "key"
+    if entry["adapter"] == "company_rss":
+        return "template"
+    return None
+
+
 def make_adapter(name: str, **kw) -> Adapter:
     try:
         cls = ADAPTERS[name]
