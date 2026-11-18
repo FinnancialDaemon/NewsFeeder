@@ -97,7 +97,7 @@ contract is `POST <url>/events` with `{"events": [fact, ...]}` (at most 100) and
   different subject), one with none publishes a single fact with an empty subject (the receiver's watch filter will count it unwatched). The receiver, not this
   feeder, decides what is watched; the feeder never looks at a watch list.
 - **Drain** (a daemon thread, idle when off): oldest first, batches of at most 100, deleted only after a 2xx; network error, 401, 429, 5xx keep the rows and back off
-  1 s doubling to 300 s (jitter). A 400/403/413/422 on a batch is bisected to the single fact the receiver refuses; that fact is deleted and counted as `rejected`
+  1 s doubling to 300 s (jitter). A 400/413/422 on a batch (403 is retryable: rows kept, backoff; after 20 refusals in a row the drainer parks and deletes nothing more) is bisected to the single fact the receiver refuses; that fact is deleted and counted as `rejected`
   (so a disabled kind or a wrongly bound token drops facts visibly rather than blocking the rest). HTTP happens outside the store lock, with a 5 s timeout.
 - **Bound:** the outbox holds at most 10,000 rows; beyond the cap new facts are dropped (the newest; older ones are kept) and counted in `dropped`, visible in `sink status`.
   The items themselves are never affected.

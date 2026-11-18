@@ -220,3 +220,9 @@ def test_sources_examples_is_tab_separated_needs_no_database_and_matches_the_shi
     assert by["sec_press"][2] == "www.sec.gov" and by["sec_edgar"][2] == "www.sec.gov" and by["company_ir"][2] == "-"
     assert by["finnhub"][4] == "key" and by["company_ir"][4] == "template" and by["bls_cpi"][4] == "-"
     assert not (tmp_path / "nohome").exists()
+
+
+@pytest.mark.parametrize("bad", ["inf", "nan", "1e12", "0", "0.5", "-1"])
+def test_sources_enable_refuses_unbounded_interval(inst, bad):
+    code, text = cli(inst, "sources", "enable", "sec_edgar", "--interval", bad)
+    assert code == 2 and "interval" in text

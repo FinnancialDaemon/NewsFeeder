@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS outbox_state (key {C} PRIMARY KEY, value {C} NOT NULL);
 CREATE INDEX IF NOT EXISTS items_published ON items (published_at);
 CREATE INDEX IF NOT EXISTS items_sort ON items (sort_at, id);
+CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at, id);
 CREATE INDEX IF NOT EXISTS items_source_time ON items (source, published_at);
 CREATE INDEX IF NOT EXISTS items_title_source ON items (title, source, published_at);
 CREATE INDEX IF NOT EXISTS items_fts_gin ON items USING GIN (fts);

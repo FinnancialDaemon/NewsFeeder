@@ -88,6 +88,9 @@ Latest stored news, newest first (`sort_at` = `published_at`, or `fetched_at` wh
 | `list` | `^[a-z][a-z0-9_-]{0,31}$` | items tagged with a **current member** of that list (`default` = the legacy watchlist). Unknown list: 404. Combines (AND) with `ticker`. |
 | `market_wide` | `true` or `false` | `true`: only items with no ticker tag (broad market notices: Fed, Treasury, SEC, ECB). `false`: only items with at least one ticker. `true` cannot be combined with `ticker` or `list` (422). |
 | `limit` | int 1-200 | default 50 |
+| `fetched_since` | ISO time with zone | inclusive lower bound on when the item was **stored** (`fetched_at`), not published. Indexed. |
+| `fetched_until` | ISO time with zone | inclusive upper bound on `fetched_at`. `fetched_since` after `fetched_until` is 422. |
+| `after_id` | whole number | keyset cursor for ingest: items with a larger id, **oldest first**; the response then has `next_after_id` (number or `null`) instead of a cursor to follow. Exclusive with `before` (422). |
 | `before` | cursor, 1-200 chars | the `next_cursor` of the previous page (opaque; do not build one). A cursor the store cannot parse is 422. |
 
 Response:
@@ -97,7 +100,7 @@ Response:
  "items": [ITEM, ...], "next_cursor": "2026-11-03T14:30:00.000000Z|123"}
 ```
 
-`next_cursor` is a string when more items exist, else `null`. To page: repeat the same query adding `before=<next_cursor>`. When using `window`, the cut-off is recomputed from "now" on each call, so keep the same `since` for stable paging.
+`next_cursor` is a string when more items exist, else `null`. To page: repeat the same query adding `before=<next_cursor>`. When using `window`, the cut-off is recomputed from "now" on each call, so keep the same `since` for stable paging. With `after_id`, page by passing `next_after_id` as the next `after_id` (ids only grow, so nothing is skipped or repeated).
 
 ### GET /v1/tickers/{symbol}/news
 
@@ -205,7 +208,7 @@ Every refusal has the same body, plus `as_of`, `provider`, `quality`:
 | 404 | `not_found` | unknown route, or unknown item id |
 | 405 | `method_not_allowed` | any method other than GET (header `Allow: GET`) |
 | 413 | `body_too_large` | declared body over 4096 bytes (HTTP layer; body has no `as_of`) |
-| 422 | `invalid_field` | bad time, naive time, bad limit/window/ticker/source/list/market_wide/history/cursor, `window`+`since`, `since` after `until`, bad `q` |
+| 422 | `invalid_field` | bad time, naive time, out-of-range time, bad `after_id`, `after_id`+`before`, bad limit/window/ticker/source/list/market_wide/history/cursor, `window`+`since`, `since` after `until`, bad `q` |
 | 422 | `unknown_parameter` | a query parameter the route does not take |
 | 429 | `too_many_failures` | 10 failed token attempts from one address in a minute |
 | 429 | `rate_limited` | more than 120 requests per minute from one token |

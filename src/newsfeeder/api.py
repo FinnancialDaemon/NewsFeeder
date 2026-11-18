@@ -16,6 +16,7 @@ The store, the clock and the auth database are injected.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import re
@@ -51,7 +52,8 @@ TICKER_FIELDS = ("ticker", "method", "confidence")
 SOURCE_FIELDS = ("source", "items", "last_ok", "last_at", "ok", "detail")
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.:\-]{0,39}$")
-NEWS_PARAMS = {"since", "until", "window", "ticker", "source", "limit", "before", "list", "market_wide"}
+NEWS_PARAMS = {"since", "until", "window", "ticker", "source", "limit", "before", "list", "market_wide",
+               "fetched_since", "fetched_until", "after_id"}
 LIST_NAME_RE = lists_mod.NAME_RE
 
 
@@ -90,6 +92,10 @@ class _Window:
         hits = self._hits[key]
         while hits and hits[0] <= edge:
             hits.popleft()
+        if len(self._hits) > 1024:         # prune idle keys so a stream of distinct keys cannot grow memory forever
+            for k in [k for k, h in self._hits.items() if not h or h[-1] <= edge]:
+                if k != key:
+                    del self._hits[k]
         return hits
 
     def count(self, key) -> int:
@@ -161,12 +167,15 @@ def _parse_time(value: str, name: str) -> datetime:
         _fail(422, "invalid_field", f"{name} must be an ISO 8601 time", "feeds request validation")
     if when.tzinfo is None:
         _fail(422, "invalid_field", f"{name} must carry a time zone (use Z or +00:00)", "feeds request validation")
-    return when.astimezone(timezone.utc)
+    try:
+        return when.astimezone(timezone.utc)
+    except OverflowError:
+        _fail(422, "invalid_field", f"{name} is out of range", "feeds request validation")
 
 
 def _limit(query) -> int:
     raw = query.get("limit", str(DEFAULT_LIMIT))
-    if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+    if not (raw.isascii() and raw.isdecimal()) or not 1 <= int(raw) <= MAX_LIMIT:
         _fail(422, "invalid_field", f"limit must be a whole number from 1 to {MAX_LIMIT}", "feeds request validation")
     return int(raw)
 
@@ -237,12 +246,14 @@ class NewsApp:
         if route.scope is None:
             return self._call(route, params, query)
         token = self._bearer(headers)
-        if self._failures.count(client) >= self.ctx.failures_per_minute:
-            _fail(429, "too_many_failures", "too many failed attempts from this address; wait a minute",
-                  "feeds tokens")
-        if token is None:
-            self._failures.add(client)
+        if token is None:      # no credential was tried: never counted, so a client that sends none cannot lock out others
             _fail(401, "unauthenticated", "a bearer token is required", "feeds tokens")
+        # Throttle per (address, presented token), not per address: local clients all share 127.0.0.1, so one bad client
+        # must not lock the others out. The digest is only a key (never stored or logged with the token).
+        client = (client, hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()[:16])
+        if self._failures.count(client) >= self.ctx.failures_per_minute:
+            _fail(429, "too_many_failures", "too many failed attempts with this token from this address; wait a minute",
+                  "feeds tokens")
         store = AuthStore(self.ctx.auth_db, self.ctx.clock)
         try:
             info = self._verify(store, token, route, client)
@@ -282,7 +293,7 @@ class NewsApp:
     def _call(self, route, params, query) -> Response:
         try:
             result = getattr(self, f"_h_{route.handler}")(params, query)
-        except ValueError:     # the store refuses a value it cannot use (a forged cursor); its text is not echoed
+        except (ValueError, OverflowError):     # the store refuses a value it cannot use (a forged cursor); its text is not echoed
             _fail(422, "invalid_field", "a parameter has a value the store cannot use (check before)",
                   "feeds request validation")
         return result if isinstance(result, Response) else Response(200, result)
@@ -297,7 +308,8 @@ class NewsApp:
     def _page(self, result) -> dict:
         items = result.get("items", []) if isinstance(result, dict) else list(result)
         return {"items": [public_item(i) for i in items],
-                "next_cursor": result.get("next_cursor") if isinstance(result, dict) else None}
+                "next_cursor": result.get("next_cursor") if isinstance(result, dict) else None,
+                **({"next_after_id": result["next_after_id"]} if isinstance(result, dict) and "next_after_id" in result else {})}
 
     def _news_args(self, query, *, ticker=None) -> dict:
         _unknown(query, NEWS_PARAMS - ({"ticker", "market_wide"} if ticker else set()))
@@ -313,6 +325,18 @@ class NewsApp:
                 args[name] = _parse_time(query[name], name)
         if "since" in args and "until" in args and args["since"] > args["until"]:
             _fail(422, "invalid_field", "since is after until", "feeds request validation")
+        for name in ("fetched_since", "fetched_until"):
+            if name in query:
+                args[name] = _parse_time(query[name], name)
+        if "fetched_since" in args and "fetched_until" in args and args["fetched_since"] > args["fetched_until"]:
+            _fail(422, "invalid_field", "fetched_since is after fetched_until", "feeds request validation")
+        if "after_id" in query:
+            raw = query["after_id"]
+            if not (raw.isascii() and raw.isdecimal()) or len(raw) > 15:
+                _fail(422, "invalid_field", "after_id must be a non-negative whole number", "feeds request validation")
+            if "before" in query:
+                _fail(422, "invalid_field", "after_id and before are exclusive: give one", "feeds request validation")
+            args["after_id"] = int(raw)
         if "source" in query:
             if not SOURCE_RE.match(query["source"]):
                 _fail(422, "invalid_field", "source is not a valid source name", "feeds request validation")
@@ -359,7 +383,7 @@ class NewsApp:
     def _h_item(self, params, query):
         _unknown(query, set())
         raw = params["id"]
-        item = self.ctx.store.get(int(raw)) if raw.isdigit() and len(raw) < 12 else None
+        item = self.ctx.store.get(int(raw)) if raw.isascii() and raw.isdecimal() and len(raw) < 12 else None
         if item is None:
             _fail(404, "not_found", "no such item", "feeds resources")
         return {"item": public_item(item)}

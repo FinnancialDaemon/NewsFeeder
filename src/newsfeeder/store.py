@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS outbox_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS items_published ON items (published_at);
 CREATE INDEX IF NOT EXISTS items_sort ON items (sort_at, id);
+CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at, id);
 CREATE INDEX IF NOT EXISTS items_source_time ON items (source, published_at);
 CREATE INDEX IF NOT EXISTS items_title_source ON items (title, source, published_at);
 CREATE INDEX IF NOT EXISTS item_tickers_ticker ON item_tickers (ticker, item_id);
@@ -216,11 +217,15 @@ class NewsStore:
         pub = _input_time(published_at) if published_at is not None else None
         fetched = _input_time(fetched_at)
         with self._lock:
-            row = self.db.execute("SELECT id FROM items WHERE url=?", (nurl,)).fetchone()
+            cols = "id, source, url, published_at, fetched_at"
+            row = self.db.execute(f"SELECT {cols} FROM items WHERE url=?", (nurl,)).fetchone()
             if row is None:
                 row = self.db.execute(
-                    f"SELECT id FROM items WHERE title=? AND source=? AND published_at {self._IS} ?", (title, source, pub)).fetchone()
+                    f"SELECT {cols} FROM items WHERE title=? AND source=? AND published_at {self._IS} ?", (title, source, pub)).fetchone()
             if row is not None:
+                if tags:
+                    with self.db:     # same article seen under another ticker: merge its tags and queue facts for new subjects only
+                        self._merge_duplicate(row, tags, filing)
                 return row["id"], False
             raw_hash = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()
             with self.db:
@@ -230,6 +235,20 @@ class NewsStore:
                 if self.sink_config() is not None:
                     self._enqueue(sink.item_facts(item_id, source, nurl, _parse_any(pub or fetched), pub is None, tags, filing))
             return item_id, True
+
+    def _merge_duplicate(self, row, tags, filing) -> None:
+        """Inside the caller's transaction: add `tags` to an existing item (a repeat of (ticker, method) is ignored) and, with a
+        sink set, queue facts only for tickers the item did not have before, so a re-crawl queues nothing."""
+        item_id = row["id"]
+        before = {r[0] for r in self.db.execute("SELECT ticker FROM item_tickers WHERE item_id=? AND ticker IS NOT NULL", (item_id,)).fetchall()}
+        self._tag_rows(item_id, self._norm_tags(item_id, tags))
+        if self.sink_config() is None:
+            return
+        new = [t for t in sink.subjects_of(tags) if t and t not in before]
+        if new:
+            when = _parse_any(row["published_at"] or row["fetched_at"])
+            self._enqueue(sink.item_facts(item_id, row["source"], row["url"], when, row["published_at"] is None,
+                                          [(t, "merge", 1.0) for t in new], filing))
 
     def _insert_item(self, values) -> int:
         """Insert one item row (and, on SQLite, its FTS5 row); returns the new id. Runs inside the caller's transaction."""
@@ -278,7 +297,9 @@ class NewsStore:
                         (key, json.dumps(value)))
 
     def _bump(self, key, n=1):
-        self._set_state(key, self._state(key) + n)
+        """Atomic increment: one statement, so no reader-modify-writer race on either backend (values are JSON integers)."""
+        self.db.execute("INSERT INTO outbox_state (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET "
+                        "value = CAST(CAST(outbox_state.value AS INTEGER) + ? AS TEXT)", (key, json.dumps(int(n)), int(n)))
 
     def _enqueue(self, facts) -> None:
         """Queue facts inside the caller's transaction. At the cap a fact is dropped (the newest, never an older one) and
@@ -358,9 +379,16 @@ class NewsStore:
             return self._item(r) if r else None
 
     def query(self, *, since=None, until=None, window=None, ticker=None, source=None, limit=50, before=None,
-              list_name=None, market_wide=None) -> dict:
+              list_name=None, market_wide=None, fetched_since=None, fetched_until=None, after_id=None) -> dict:
         """`list_name`: items tagged with a current member of that list (`default` = the legacy watchlist).
-        `market_wide` True: only items with no ticker tag; False: only items with at least one ticker."""
+        `market_wide` True: only items with no ticker tag; False: only items with at least one ticker.
+        `fetched_since` (>=) / `fetched_until` (<=): when the item was stored, not when it was published.
+        `after_id`: keyset cursor for ingest readers: items with a larger id, oldest first (result has `next_after_id`);
+        exclusive with `before`."""
+        if after_id is not None and before:
+            raise ValueError("after_id and before are exclusive")
+        if after_id is not None and (isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0):
+            raise ValueError("after_id must be a non-negative integer")
         if window is not None and since is not None:
             raise ValueError("since and window are exclusive")
         if window is not None:
@@ -373,6 +401,12 @@ class NewsStore:
             where.append("i.sort_at >= ?"); args.append(_input_time(since))
         if until is not None:
             where.append("i.sort_at <= ?"); args.append(_input_time(until))
+        if fetched_since is not None:
+            where.append("i.fetched_at >= ?"); args.append(_input_time(fetched_since))
+        if fetched_until is not None:
+            where.append("i.fetched_at <= ?"); args.append(_input_time(fetched_until))
+        if after_id is not None:
+            where.append("i.id > ?"); args.append(after_id)
         if source:
             where.append("i.source = ?"); args.append(source)
         if ticker:
@@ -395,11 +429,13 @@ class NewsStore:
                 raise ValueError("bad cursor")
             where.append("(i.sort_at < ? OR (i.sort_at = ? AND i.id < ?))"); args += [ts, ts, int(bid)]
         sql = "SELECT i.* FROM items i" + (" WHERE " + " AND ".join(where) if where else "") + \
-              " ORDER BY i.sort_at DESC, i.id DESC LIMIT ?"
+              (" ORDER BY i.id ASC LIMIT ?" if after_id is not None else " ORDER BY i.sort_at DESC, i.id DESC LIMIT ?")
         with self._lock:
             rows = self.db.execute(sql, args + [limit + 1]).fetchall()
             page = rows[:limit]
             items = [self._item(r) for r in page]
+        if after_id is not None:
+            return {"items": items, "next_cursor": None, "next_after_id": page[-1]["id"] if len(rows) > limit else None}
         nxt = f"{page[-1]['sort_at']}|{page[-1]['id']}" if len(rows) > limit else None
         return {"items": items, "next_cursor": nxt}
 

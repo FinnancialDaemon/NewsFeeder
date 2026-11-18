@@ -342,6 +342,21 @@ class HttpFetcher:
         self._host_intervals = {h.lower(): float(v) for h, v in (host_intervals or {}).items()}   # per-host floor
         self._last: dict[str, float] = {}
 
+    @staticmethod
+    def _read_capped(r, url: str) -> bytes:
+        """Read the body in chunks and abort once MAX_BYTES is passed; the cap counts the decompressed bytes."""
+        try:
+            if int(r.headers.get("Content-Length", 0)) > MAX_BYTES:
+                raise FeedError(f"{url}: response too large")
+        except ValueError:
+            pass
+        buf = bytearray()
+        for chunk in r.iter_bytes():          # decoded (decompressed) chunks
+            buf += chunk
+            if len(buf) > MAX_BYTES:
+                raise FeedError(f"{url}: response too large")
+        return bytes(buf)
+
     def check_domain(self, url: str) -> None:
         host = (urlsplit(url).hostname or "").lower()
         if host not in self.allowed:
@@ -360,7 +375,11 @@ class HttpFetcher:
                 self._sleep(wait)
             self._last[host] = time.monotonic()
             try:
-                r = self.client.get(req.url, params=req.params or None, headers=headers)
+                with self.client.stream("GET", req.url, params=req.params or None, headers=headers) as r:
+                    status, hdrs = r.status_code, r.headers
+                    body = b""
+                    if status < 300 and status != 304:
+                        body = self._read_capped(r, req.url)
             except httpx.TimeoutException as e:
                 if attempt < RETRIES:
                     self._sleep(2.0 ** attempt)
@@ -368,18 +387,28 @@ class HttpFetcher:
                 raise FeedError(f"{req.url}: {type(e).__name__}") from e
             except httpx.HTTPError as e:
                 raise FeedError(f"{req.url}: {type(e).__name__}") from e
-            if r.status_code in RETRY_STATUS and attempt < RETRIES:
+            if status in RETRY_STATUS and attempt < RETRIES:
                 try:
-                    delay = float(r.headers.get("Retry-After", ""))
+                    delay = float(hdrs.get("Retry-After", ""))
+                    if delay != delay:            # nan
+                        raise ValueError
                 except ValueError:
                     delay = 2.0 ** attempt
-                self._sleep(min(delay, 30.0))
+                self._sleep(min(max(delay, 0.0), 30.0))     # never negative, never beyond 30 s
                 continue
-            if r.status_code == 304:
-                return Response(304, "", dict(r.headers))
-            if r.status_code >= 300:    # redirects are not followed: the allow-list would be bypassed
-                raise FeedError(f"{req.url}: HTTP {r.status_code}")
-            if len(r.content) > MAX_BYTES:
-                raise FeedError(f"{req.url}: response too large")
-            return Response(r.status_code, r.text, dict(r.headers))
+            if status == 304:
+                return Response(304, "", dict(hdrs))
+            if status >= 300:    # redirects are not followed: the allow-list would be bypassed
+                raise FeedError(f"{req.url}: HTTP {status}")
+            return Response(status, body.decode(r.encoding or "utf-8", errors="replace"), dict(hdrs))
         raise FeedError(f"{req.url}: gave up")
+
+
+SEC_HOST = "www.sec.gov"
+SEC_MIN_INTERVAL = 0.1          # SEC fair access: at most 10 requests per second (an external rule, not a preference)
+
+
+def build_fetcher(domains, contact=None, **kw) -> HttpFetcher:
+    """The one fetcher factory (daemon and `crawl once`), so host pacing applies on both."""
+    kw.setdefault("host_intervals", {SEC_HOST: SEC_MIN_INTERVAL})
+    return HttpFetcher(domains, contact=contact, **kw)

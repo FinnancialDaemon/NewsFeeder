@@ -8,6 +8,7 @@ request header. SIGTERM/SIGINT stop the server and the crawler cleanly.
 """
 import os
 import signal
+import subprocess
 import threading
 
 from newsfeeder import settings, sources as news_sources
@@ -20,8 +21,7 @@ from newsfeeder.fetch import resolve_contact
 from newsfeeder.sink import Drainer
 from newsfeeder import dbconfig
 
-SEC_HOST = "www.sec.gov"
-SEC_MIN_INTERVAL = 0.1          # SEC fair access: at most 10 requests per second (an external rule, not a preference)
+SEC_HOST, SEC_MIN_INTERVAL = news_sources.SEC_HOST, news_sources.SEC_MIN_INTERVAL
 TICK_POLL_S = 1.0
 
 
@@ -64,7 +64,7 @@ class StoreSettings:
         domains = tuple(settings.stored_domains(self.store))
         contact = resolve_contact(self.store.get_setting(settings.CONTACT_KEY, ""))[0]
         if (domains, contact) != self._http_sig:
-            self._http = news_sources.HttpFetcher(domains, contact=contact, host_intervals={SEC_HOST: SEC_MIN_INTERVAL})
+            self._http = news_sources.build_fetcher(domains, contact)
             self._http_sig = (domains, contact)
         return self._http
 
@@ -171,13 +171,48 @@ def read_pid(instance):
 def run_with_pidfile(instance, out=None, **kwargs) -> int:
     """`run`, guarded by a pidfile: refuses when another daemon of this instance runs; removed on exit."""
     out = out or (lambda text: print(text, flush=True))
-    existing = read_pid(instance)
-    if existing is not None and existing != os.getpid():
-        out(f"error: newsfeeder already runs for instance {instance.name} (pid {existing})")
-        return 1
     instance.run_dir.mkdir(parents=True, exist_ok=True)
-    instance.pidfile.write_text(str(os.getpid()))
+    for _ in range(3):
+        existing = read_pid(instance)          # removes a stale file
+        if existing is not None and existing != os.getpid():
+            out(f"error: newsfeeder already runs for instance {instance.name} (pid {existing})")
+            return 1
+        try:                                   # O_EXCL: two starters cannot both create the file
+            fd = os.open(instance.pidfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            if existing == os.getpid():
+                instance.pidfile.write_text(str(os.getpid()))
+                break
+            continue
+        with os.fdopen(fd, "w") as f:
+            f.write(str(os.getpid()))
+        break
+    else:
+        out(f"error: could not take the pidfile of instance {instance.name}")
+        return 1
     try:
         return run(instance, out, **kwargs)
     finally:
-        instance.pidfile.unlink(missing_ok=True)
+        _unlink_own_pidfile(instance)
+
+
+def _unlink_own_pidfile(instance) -> None:
+    """Remove the pidfile only when it still holds this process's pid (never another daemon's)."""
+    try:
+        if int(instance.pidfile.read_text().strip()) == os.getpid():
+            instance.pidfile.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+def is_newsfeeder_process(pid: int) -> bool:
+    """True when the command line of `pid` names newsfeeder (a reused pid belongs to something else). Unknown = False."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        try:
+            cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return "newsfeeder" in cmd

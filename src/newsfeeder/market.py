@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from newsfeeder.errors import MAX_INTERVAL_S
+
 EXAMPLE_LABEL = "example, not a recommendation"
 TZ_KEY, OPEN_KEY, CLOSE_KEY = "market.tz", "market.open", "market.close"
 LEAD_KEY, OFFHOURS_KEY, HOLIDAYS_KEY = "market.lead_minutes", "market.offhours_interval_s", "market.holidays"
@@ -105,8 +107,9 @@ def validate(s: MarketSettings) -> MarketSettings:
         raise MarketError("open must be earlier than close")
     if isinstance(s.lead_minutes, bool) or not isinstance(s.lead_minutes, int) or not 0 <= s.lead_minutes <= o.hour * 60 + o.minute:
         raise MarketError("lead minutes must be a whole number from 0 up to the minutes since midnight at the open (the lead stays on the same day)")
-    if isinstance(s.offhours_interval_s, bool) or s.offhours_interval_s < MIN_OFFHOURS_INTERVAL_S:
-        raise MarketError("off-hours interval must be a positive number of seconds")
+    if isinstance(s.offhours_interval_s, bool) or not isinstance(s.offhours_interval_s, (int, float)) \
+            or not MIN_OFFHOURS_INTERVAL_S <= s.offhours_interval_s <= MAX_INTERVAL_S:    # also rejects nan and inf
+        raise MarketError("off-hours interval must be a finite number of seconds from 1 to one year")
     for h in s.holidays:
         validate_holiday(h)
         if h.kind == "early" and not (o < _hhmm(h.close, "early close") <= c):
@@ -191,7 +194,9 @@ def holidays_stored(store) -> bool:
 
 def load(store) -> MarketSettings:
     """The user's stored values over the labelled example defaults; holidays: the example list until the user changes it."""
-    g = lambda k: DEFAULTS[k] if _get(store, k) is None else _get(store, k)
+    def g(k):                # one stored-value lookup per key (the old-key fallback inside _get is the only second read)
+        v = _get(store, k)
+        return DEFAULTS[k] if v is None else v
     return MarketSettings(str(g(TZ_KEY)), str(g(OPEN_KEY)), str(g(CLOSE_KEY)), int(g(LEAD_KEY)), float(g(OFFHOURS_KEY)),
                           tuple(stored_holidays(store)))
 

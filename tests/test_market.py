@@ -210,3 +210,10 @@ def test_broken_pipe_exits_quietly(inst, capsys):
 def test_status_labels_backend_by_kind(inst):
     code, text = cli(inst, "status")
     assert text.startswith("storage: sqlite (news.db);")
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), 1e12, 0])
+def test_offhours_interval_must_be_finite_and_bounded(bad):
+    from dataclasses import replace
+    with pytest.raises(market.MarketError):
+        market.validate(replace(market.MarketSettings(), offhours_interval_s=bad))

@@ -62,3 +62,17 @@ def test_settings_are_in_news_db_with_history(tmp_path):
     with pytest.raises(ValueError):
         store.set_setting("x", 1, actor="", reason="r")
     store.close()
+
+
+def test_no_token_shaped_secret_in_tracked_files():
+    import re
+    import subprocess
+    root = SRC.parents[1]
+    pattern = re.compile(r"nf_[0-9a-f]{16}_[0-9a-f]{64}")
+    files = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout.split(b"\0")
+    hits = []
+    for name in filter(None, files):
+        p = root / name.decode()
+        if p.is_file() and pattern.search(p.read_bytes().decode("utf-8", "ignore")):
+            hits.append(name.decode())     # file name only: never print the match
+    assert hits == []

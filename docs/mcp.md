@@ -32,7 +32,7 @@ agent learns how to read the results.
 
 | Tool | REST route | Arguments |
 |---|---|---|
-| `get_news` | `GET /v1/news` | `window` or `since` (+`until`), `ticker`, `source`, `list`, `market_wide`, `limit` 1-200, `before` (cursor) |
+| `get_news` | `GET /v1/news` | `window` or `since` (+`until`), `ticker`, `source`, `list`, `market_wide`, `limit` 1-200, `before` (cursor), `fetched_since`, `fetched_until`, `after_id` |
 | `get_ticker_news` | `GET /v1/tickers/{symbol}/news` | `symbol`, same filters except `ticker` and `market_wide` |
 | `search_news` | `GET /v1/news/search` | `q`, `limit` |
 | `get_news_item` | `GET /v1/news/{id}` | `id` |

@@ -15,8 +15,10 @@ Payloads carry ids, times, URLs and symbols only: never a title, a body or any o
 not facts; an item with several tickers publishes one fact per ticker, an item with none one fact with an empty subject.
 
 Outbox bounds: at most OUTBOX_CAP rows. Beyond the cap the NEWEST facts are dropped (not queued) and counted in `dropped`
-(shown by `sink status`); nothing older is lost and nothing is dropped silently. A fact the receiver refuses (400, 403, 413,
-422) is found by bisecting the batch, deleted and counted in `rejected`. Network errors, 401, 429 and 5xx keep the rows.
+(shown by `sink status`); nothing older is lost and nothing is dropped silently. A fact the receiver refuses (400, 413,
+422) is found by bisecting the batch, deleted and counted in `rejected`; after MAX_CONSECUTIVE_REFUSALS refusals in a row
+with no success in between the drainer parks (last_error `parked_refusals`): it keeps the rows and retries with backoff.
+Network errors, 401, 403, 429 and 5xx keep the rows.
 """
 import ipaddress
 import json
@@ -41,7 +43,10 @@ TIMEOUT_S = 5
 BACKOFF_START_S, BACKOFF_CAP_S = 1.0, 300.0
 IDLE_POLL_S = 1.0
 URL_MAX, TOKEN_MAX = 200, 512
-REFUSED = (400, 403, 413, 422)   # the receiver judged the fact itself bad: dropped and counted, never retried forever
+REFUSED = (400, 413, 422)        # the receiver judged the fact itself bad: dropped and counted, never retried forever
+# 403 is NOT here: it is an authorization problem (wrong token or source binding), not a bad fact, so it keeps the rows and backs off.
+MAX_CONSECUTIVE_REFUSALS = 20    # mechanism bound: after this many refusals in a row without one success the drainer parks
+                                 # (keeps every remaining row, retries with backoff) instead of draining the whole outbox
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _PATH = re.compile(r"^(/(?!\.+(/|\Z))[A-Za-z0-9._~-]{1,40}){0,4}\Z")
@@ -253,6 +258,7 @@ class Drainer:
     def __init__(self, store, *, opener=None, timeout=TIMEOUT_S, rng=random.random):
         self.store, self.opener, self.timeout, self.rng = store, opener, timeout, rng
         self.failures = 0
+        self.refused_streak = 0                  # consecutive refused facts since the last accepted one
 
     def _token(self, cfg):
         try:
@@ -283,8 +289,12 @@ class Drainer:
             return -1
         if 200 <= status < 300:
             self.store.outbox_done([i for i, _ in rows])
+            self.refused_streak = 0
             return len(rows)
         if status in REFUSED:
+            if self.refused_streak >= MAX_CONSECUTIVE_REFUSALS:      # parked: delete nothing until something is accepted
+                self.store.outbox_note_error("parked_refusals")
+                return -1
             return self._split(cfg, token, rows, status)
         self.store.outbox_note_error(f"http_{status}")
         return -1
@@ -292,18 +302,24 @@ class Drainer:
     def _split(self, cfg, token, rows, status) -> int:
         """The receiver refused the batch as a whole (one bad fact refuses all): find the bad ones one by one."""
         if len(rows) == 1:
+            self.refused_streak += 1
             self.store.outbox_reject([rows[0][0]], status)
             return 1
         done = 0
         for row in rows:
+            if self.refused_streak >= MAX_CONSECUTIVE_REFUSALS:
+                self.store.outbox_note_error("parked_refusals")
+                return done or -1
             try:
                 one = post_batch(cfg, token, [row], opener=self.opener, timeout=self.timeout)
             except SinkError as e:
                 self.store.outbox_note_error(e.code)
                 return done or -1
             if 200 <= one < 300:
+                self.refused_streak = 0
                 self.store.outbox_done([row[0]])
             elif one in REFUSED:
+                self.refused_streak += 1
                 self.store.outbox_reject([row[0]], one)
             else:
                 self.store.outbox_note_error(f"http_{one}")

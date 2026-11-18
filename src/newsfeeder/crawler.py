@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from newsfeeder import market as market_clock
-from newsfeeder.errors import FeedError
+from newsfeeder.errors import ConfigError, FeedError, check_interval
 from newsfeeder.sources import RawItem, Response, make_adapter
 from newsfeeder.tagging import tag_item
 
@@ -29,7 +29,8 @@ class SourceConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "SourceConfig":
-        return cls(d["name"], d["adapter"], dict(d.get("params") or {}), float(d.get("interval_s", 3600)), bool(d.get("enabled", False)))
+        return cls(d["name"], d["adapter"], dict(d.get("params") or {}), check_interval(d.get("interval_s", 3600), "interval_s"),
+                   bool(d.get("enabled", False)))
 
 
 @dataclass
@@ -58,14 +59,29 @@ class Crawler:
 
     def _configs(self) -> list[SourceConfig]:
         raw = self._sources() if callable(self._sources) else self._sources
-        return [c if isinstance(c, SourceConfig) else SourceConfig.from_dict(c) for c in raw]
+        out = []
+        for c in raw:
+            try:
+                out.append(c if isinstance(c, SourceConfig) else SourceConfig.from_dict(c))
+            except (ConfigError, KeyError, TypeError, ValueError):
+                continue               # a corrupt stored source is skipped, never fatal to the others
+        return out
 
     def _watch(self) -> dict:
         w = self._watchlist() if callable(self._watchlist) else self._watchlist
         return dict(w or {})
 
+    MARKET_CACHE_S = 5.0     # labelled bound: market settings are re-read at most this often (a CLI change shows within it)
+
     def _market_settings(self):
-        m = self._market() if callable(self._market) else self._market
+        if not callable(self._market):
+            return self._market
+        now = self.clock.now()
+        c = getattr(self, "_market_cache", None)
+        if c is not None and 0 <= (now - c[0]).total_seconds() < self.MARKET_CACHE_S:
+            return c[1]
+        m = self._market()
+        self._market_cache = (now, m)
         return m
 
     def interval_for(self, cfg: SourceConfig, now=None) -> float:
@@ -88,7 +104,14 @@ class Crawler:
 
     def due(self) -> list[SourceConfig]:
         now = self.clock.now()
-        return [c for c in self._configs() if c.enabled and (self.next_due(c) or now) <= now]
+        out = []
+        for c in self._configs():
+            try:                       # one bad source (corrupt interval, overflow) must not starve the others
+                if c.enabled and (self.next_due(c) or now) <= now:
+                    out.append(c)
+            except (ArithmeticError, ValueError, TypeError, ConfigError):
+                continue
+        return out
 
     def tick(self) -> dict[str, SourceReport]:
         """Run every enabled source that is due once. Returns a report per source that ran."""
@@ -120,16 +143,21 @@ class Crawler:
                 if resp.status == 304:
                     rep.not_modified += 1
                     continue
-                self._remember(key, resp)
                 items = adapter.parse(req, resp.text, cfg.name)
             except Exception as e:    # any failure of one request is isolated, whatever its type
                 rep.errors.append(f"{req.symbol or req.url}: {e}")
                 continue
+            store_errors = 0
             for it in items:
                 try:
                     self._store(it, watch, rep)
                 except Exception as e:
+                    store_errors += 1
                     rep.errors.append(f"store {it.url}: {e}")
+            if store_errors:
+                self._validators.pop(key, None)    # remember validators only after parse AND store succeeded: else a 304 loses items
+            else:
+                self._remember(key, resp)
         self._finish(cfg, rep, now)
         return rep
 

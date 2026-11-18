@@ -158,3 +158,39 @@ def test_injected_instruction_stored_only_as_data(env):
     it = store.query(ticker="NVDA")["items"][0]
     assert "place_order" in (store.get(it["id"])["body"])    # returned as text, nothing acted on
     assert set(c.tick().keys()) <= {"a"}
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), 1e12, 0, 0.5, -3, True, "x", None])
+def test_interval_validation_rejects_unusable_values(bad):
+    from newsfeeder.errors import ConfigError
+    with pytest.raises(ConfigError):
+        SourceConfig.from_dict({"name": "a", "adapter": "rss", "interval_s": bad})
+
+
+def test_one_bad_source_does_not_starve_the_others(env):
+    raw = [{"name": "bad", "adapter": "rss", "params": {"url": "https://x.test/feed"}, "interval_s": 1e12, "enabled": True},
+           {"name": "inf", "adapter": "rss", "params": {"url": "https://x.test/feed"}, "interval_s": float("inf"), "enabled": True},
+           rss_cfg("good")]
+    c, f, store, clock = make(env, {"https://x.test/feed": Response(200, RSS)}, raw)
+    assert list(c.tick()) == ["good"]
+    # a SourceConfig built directly with a bad interval fails inside due(), not in the loop
+    c._last["x"] = (clock.now(), 0.0)
+    c2, *_ = make(env, {"https://x.test/feed": Response(200, RSS)}, [rss_cfg("x", interval=float("inf")), rss_cfg("good")])
+    c2._last["x"] = (clock.now(), 0.0)
+    assert [s.name for s in c2.due()] == ["good"]
+
+
+def test_validators_not_remembered_when_storing_fails(env, monkeypatch):
+    routes = {"https://x.test/feed": Response(200, RSS, {"ETag": "E1"})}
+    c, f, store, clock = make(env, routes, [rss_cfg()])
+    monkeypatch.setattr(store, "add_item", lambda **kw: (_ for _ in ()).throw(RuntimeError("db down")))
+    assert not c.tick()["a"].ok
+    clock.advance(seconds=1000)
+    c.tick()
+    assert f.calls[1][1] is None                     # no validator: the next fetch is unconditional, so nothing stays lost
+    monkeypatch.undo()
+    clock.advance(seconds=1000)
+    c.tick()
+    clock.advance(seconds=1000)
+    c.tick()
+    assert f.calls[-1][1] == {"etag": "E1"}          # remembered once a run succeeded

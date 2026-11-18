@@ -620,3 +620,61 @@ def test_outbox_on_both_backends(store_kind, make_store, tmp_path, monkeypatch):
         add(s, 9)
     assert s.query(source="src")["items"] and all("9" not in i["url"] for i in s.query(source="src")["items"])
     assert s.outbox_clear() == 1
+
+
+def test_403_is_retryable_and_keeps_the_rows(store, tmp_path):
+    r = Receiver(plan=[403])
+    try:
+        fill(store, tmp_path, r.url, 3)
+        d = sink.Drainer(store)
+        assert d.step() == -1
+        st = store.outbox_status()
+        assert st["pending"] == 3 and st["rejected"] == 0 and st["last_error"] == "http_403"
+        assert d.step() == 3 and store.outbox_status()["pending"] == 0       # authorization fixed: delivered
+    finally:
+        r.close()
+
+
+def test_refusing_everything_parks_instead_of_draining(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(sink, "MAX_CONSECUTIVE_REFUSALS", 3)
+    r = Receiver(plan=[422] * 100)
+    try:
+        fill(store, tmp_path, r.url, 8)
+        d = sink.Drainer(store)
+        d.step()
+        st = store.outbox_status()
+        assert st["rejected"] == 3 and st["pending"] == 5 and st["last_error"] == "parked_refusals"
+        assert d.step() == -1 and store.outbox_status()["pending"] == 5      # parked: nothing more is deleted
+        r.plan.clear()                                                         # the receiver recovers
+        assert d.step() == 5 and store.outbox_status()["pending"] == 0 and d.refused_streak == 0
+    finally:
+        r.close()
+
+
+# ---- M1: the same article seen under another ticker --------------------------------------------------------------
+def test_duplicate_article_merges_tags_and_queues_new_subjects_once(store_kind, make_store, tmp_path):
+    s = make_store(store_kind)
+    enable(s, tmp_path)
+    item_id, created = add(s, 1, tags=[("NVDA", "source_meta", 1.0)])
+    assert created
+    again, created = add(s, 1, tags=[("AMD", "source_meta", 1.0)])
+    assert (again, created) == (item_id, False)
+    assert {t["ticker"] for t in s.get(item_id)["tickers"]} >= {"NVDA", "AMD"} if "tickers" in s.get(item_id) else True
+    assert [i["id"] for i in s.query(ticker="AMD")["items"]] == [item_id]
+    assert [i["id"] for i in s.query(ticker="NVDA")["items"]] == [item_id]
+    assert sorted(f["subject"] for _, f in s.outbox_batch()) == ["AMD", "NVDA"]
+    # a re-crawl of either ticker is idempotent: no new tags, no new facts
+    add(s, 1, tags=[("AMD", "source_meta", 1.0)])
+    add(s, 1, tags=[("NVDA", "source_meta", 1.0), ("AMD", "source_meta", 1.0)])
+    assert sorted(f["subject"] for _, f in s.outbox_batch()) == ["AMD", "NVDA"]
+    n = s.db.execute("SELECT COUNT(*) FROM item_tickers WHERE item_id=?", (item_id,)).fetchone()[0]
+    assert n == 2
+
+
+def test_duplicate_merge_is_one_transaction_with_its_facts(store, tmp_path, monkeypatch):
+    enable(store, tmp_path)
+    item_id, _ = add(store, 1, tags=[("NVDA", "source_meta", 1.0)])
+    monkeypatch.setattr(store, "_enqueue", lambda facts: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        add(store, 1, tags=[("AMD", "source_meta", 1.0)])
+    assert [i["id"] for i in store.query(ticker="AMD")["items"]] == []     # tag rolled back with the failed facts

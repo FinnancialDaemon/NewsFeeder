@@ -71,13 +71,29 @@ def test_auth_and_scope(env):
     assert env.get("/v1/news")[0] == 200
 
 
-def test_failed_token_attempts_are_throttled_per_address(env):
+def test_failed_token_attempts_are_throttled_per_token_and_address(env):
     for _ in range(news_api.FAILURES_PER_MINUTE):
         assert env.get("/v1/news", who="bad.token")[0] == 401
     assert env.get("/v1/news", who="bad.token")[0] == 429
-    assert env.get("/v1/news")[0] == 429                       # the address is blocked for the window ...
+    assert env.get("/v1/news")[0] == 200                       # a different (good) client on the same address is not locked out
+    assert env.get("/v1/news", who=None)[0] == 401             # and a missing token is neither counted nor blocked by it
     env.clock.advance(seconds=61)
-    assert env.get("/v1/news")[0] == 200                       # ... and only for the window
+    assert env.get("/v1/news", who="bad.token")[0] == 401      # the bad key is free again after the window
+
+
+def test_missing_tokens_are_never_counted(env):
+    for _ in range(news_api.FAILURES_PER_MINUTE * 3):
+        assert env.get("/v1/news", who=None)[0] == 401
+    assert env.get("/v1/news")[0] == 200
+
+
+def test_throttle_window_prunes_idle_keys(env):
+    w = news_api._Window(env.clock)
+    for i in range(1100):
+        w.add(i)
+    env.clock.advance(seconds=61)
+    w.add("fresh")
+    assert len(w._hits) < 1100
 
 
 def test_no_write_routes(env):

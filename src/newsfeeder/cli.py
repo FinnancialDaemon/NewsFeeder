@@ -11,7 +11,7 @@
     names list|set SYMBOL NAME [NAME ...]|rm SYMBOL  (company names the tagger matches)
     contact show|set EMAIL                           (sent to SEC in the User-Agent)
     crawl once                                       (every enabled source now; the daemon does this on a schedule)
-    news [SYMBOL] [--window W | --since ISO] [--until ISO] [--source S] [--list NAME] [--market-wide] [--limit N]
+    news [SYMBOL] [--window W | --since ISO] [--until ISO] [--fetched-since ISO] [--fetched-until ISO] [--after-id N] [--source S] [--list NAME] [--market-wide] [--limit N]
     sink set --url URL --token-file PATH|off [--discard]|status|test   (event sink, default off)
     market show|set [--tz --open --close --lead-minutes --offhours-interval]|holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset   (market clock)
     status
@@ -37,7 +37,7 @@ from pathlib import Path
 from newsfeeder import config, daemon, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, parse_ttl
 from newsfeeder.clock import SystemClock
-from newsfeeder.errors import ConfigError, FeedError, NewsFeederError
+from newsfeeder.errors import ConfigError, FeedError, NewsFeederError, check_interval
 from newsfeeder.fetch import PLACEHOLDER_CONTACT, check_symbol, resolve_contact, valid_contact
 from newsfeeder.store import WINDOWS
 from newsfeeder.tagging import MIN_NAME_LEN
@@ -140,8 +140,10 @@ def _sources(args, store, out):
         if args.interval is None:
             out("error: give --interval SECONDS: how often to fetch is your choice, there is no default")
             return 2
-        if args.interval <= 0:
-            out("error: --interval must be a positive number of seconds")
+        try:
+            args.interval = check_interval(args.interval, "--interval")
+        except ConfigError as e:
+            out(f"error: {e}")
             return 2
         by_name[name].update(enabled=True, interval_s=args.interval)
     else:
@@ -404,8 +406,8 @@ def _crawl(store, clock, fetcher, out):
         out("no source is enabled; see: newsfeeder sources list")
         return 2
     if fetcher is None:
-        fetcher = news_sources.HttpFetcher(settings.stored_domains(store),
-                                           contact=resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
+        fetcher = news_sources.build_fetcher(settings.stored_domains(store),
+                                           resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
     reports = Crawler(store, fetcher, clock, sources, lambda: settings.watchlist_names(store)).crawl_once()
     failed = 0
     for name, rep in reports.items():
@@ -425,7 +427,9 @@ def _news(args, store, out):
             out(f"error: --window must be one of {', '.join(WINDOWS)}")
             return 2
         kw["window"] = args.window
-    for name in ("since", "until"):
+    if args.after_id is not None:
+        kw["after_id"] = args.after_id
+    for name in ("since", "until", "fetched_since", "fetched_until"):
         value = getattr(args, name)
         if value:
             when = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -549,7 +553,18 @@ def _stop(instance, out):
     if pid is None:
         out("newsfeeder is not running")
         return 0
-    os.kill(pid, 15)
+    if not daemon.is_newsfeeder_process(pid):
+        out(f"error: pid {pid} in the pidfile is not a newsfeeder process; not signalled (remove {instance.pidfile} if stale)")
+        return 1
+    try:
+        os.kill(pid, 15)
+    except ProcessLookupError:
+        instance.pidfile.unlink(missing_ok=True)
+        out("newsfeeder is not running")
+        return 0
+    except PermissionError:
+        out(f"error: not allowed to stop pid {pid} (another user's process)")
+        return 1
     deadline = time.time() + STOP_WAIT_S
     while time.time() < deadline:
         if not daemon.pid_alive(pid):
@@ -687,6 +702,9 @@ def build_parser():
     n.add_argument("--window", help=f"one of {', '.join(WINDOWS)}")
     n.add_argument("--since", help="ISO time (exclusive with --window)")
     n.add_argument("--until", help="ISO time")
+    n.add_argument("--fetched-since", help="ISO time: items stored at or after it (not the publication time)")
+    n.add_argument("--fetched-until", help="ISO time: items stored at or before it")
+    n.add_argument("--after-id", type=int, help="items with a larger id, oldest first (ingest cursor)")
     n.add_argument("--source")
     n.add_argument("--list", help="only items tagged with a current member of this list")
     n.add_argument("--market-wide", action="store_true", help="only items with no ticker (Fed, Treasury, SEC, ECB, ...)")
