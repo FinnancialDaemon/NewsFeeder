@@ -456,7 +456,7 @@ def test_a_restarted_server_does_not_break_the_next_calls(make_store, pg_dsn):
     assert s.source_counts() == {"s1": 1}
     with psycopg.connect(pg_dsn, autocommit=True) as c:             # what a server restart does to idle connections
         c.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                  "WHERE application_name='newsfeeder' AND pid <> pg_backend_pid()")
+                  "WHERE application_name='newsfeeder' AND pid <> pg_backend_pid() AND datname = current_database()")
     import time
     time.sleep(0.3)
     assert s.source_counts() == {"s1": 1}
@@ -471,7 +471,8 @@ def test_losing_the_writer_lock_connection_is_detected(pg_dsn, pg_schema):
     s.acquire_writer_lock()
     s.check_writer_lock()                                                # healthy: silent
     with psycopg.connect(pg_dsn, autocommit=True) as c:                  # the server drops the lock's session
-        c.execute("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND pid <> pg_backend_pid()")
+        c.execute("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND pid <> pg_backend_pid() "
+                  "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
     with pytest.raises(ConfigError, match="lost the writer lock"):
         s.check_writer_lock()
     s.close()
@@ -482,7 +483,8 @@ def test_the_daemon_exits_with_an_error_when_it_loses_the_writer_lock(pg):
     from test_daemon import Fetcher, Running
     with Running(pg, Fetcher()) as d:
         with psycopg.connect(os.environ["NEWSFEEDER_TEST_PG_DSN"], autocommit=True) as c:
-            c.execute("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND pid <> pg_backend_pid()")
+            c.execute("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND pid <> pg_backend_pid() "
+                  "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
         d.thread.join(10)
         assert not d.thread.is_alive()
     assert d.code == 1 and any("lost the writer lock" in x for x in d.lines)
