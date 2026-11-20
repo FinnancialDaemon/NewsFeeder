@@ -13,7 +13,7 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 ## Layout
 - `src/newsfeeder/`: `api.py` (REST), `auth.py` (`nf_...` tokens, `newsfeeder-auth.db`), `crawler.py`, `sources.py`
   (adapters + fetcher + domain allow-list), `fetch.py`, `tagging.py` (rule-based tickers), `store.py` (`news.db`),
-  `settings.py`, `lists.py` (named ticker lists, plain, CLI-managed), `sink.py` (the generic event sink and outbox drain), `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
+  `settings.py`, `lists.py` (named ticker lists, plain, CLI-managed), `lookup.py` (the one-time EODHD ticker lookup and its purge, CLI-only; see `docs/feeds.md`), `sink.py` (the generic event sink and outbox drain), `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
   Optional Postgres backend: `dbconfig.py` (which backend, DSN secrecy, `open_store`), `pgdb.py` + `pgstore.py` (imported only when active), `migrate.py`, `dbcmd.py` (`newsfeeder db ...`).
 - `install.sh` (venv from the lock files, idempotent, no sudo, `--dry-run`) and `setup.sh` (wizard over the CLI; `--non-interactive` for
   scripts; docs in `docs/install.md`) live at the repo root; tests in `tests/test_install_setup.py`.
@@ -33,6 +33,7 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
   names no receiver and imports none (a test enforces it). It only sends facts (ids, times, URLs, symbols; never a title, body or any outside
   text) from a local `outbox` table written in the item's own transaction; the token never appears in a DB, log, error, argv or output;
   a drain failure never blocks crawling; the outbox is capped (10,000, newest dropped, count shown). No route or MCP tool touches it.
+- **One-time lookup (`lookup.py`):** `newsfeeder lookup SYMBOL` is one explicit CLI retrieval, never a source, schedule or route (REST/MCP only list its log). `lookup purge` is the single explicit exception to "no deletion of news" and touches only source `eodhd_news`. Vendor `tags`/`sentiment` live in `items.provider_meta` as vendor inputs, never facts.
 - **Read-only API:** no write route, ever. What is crawled (sources, domains, watchlist, names, contact) is changed only by
   the person at the CLI and is stored in `news.db`, never as constants in code. Nothing is enabled by default; shipped
   examples are labelled "example, not a recommendation".

@@ -11,6 +11,7 @@
     names list|set SYMBOL NAME [NAME ...]|rm SYMBOL  (company names the tagger matches)
     contact show|set EMAIL                           (sent to SEC in the User-Agent)
     crawl once                                       (every enabled source now; the daemon does this on a schedule)
+    lookup SYMBOL [--limit N]|list|purge SYMBOL... [--dry-run|--yes]   (ONE explicit EODHD news retrieval of one ticker; no subscription)
     news [SYMBOL] [--window W | --since ISO] [--until ISO] [--fetched-since ISO] [--fetched-until ISO] [--after-id N] [--source S] [--list NAME] [--market-wide] [--limit N]
     sink set --url URL --token-file PATH|off [--discard]|status|test   (event sink, default off)
     market show|set [--tz --open --close --lead-minutes --offhours-interval]|holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset   (market clock)
@@ -34,7 +35,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from newsfeeder import config, daemon, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
+from newsfeeder import config, daemon, lookup as lookup_mod, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError, check_interval
@@ -85,6 +86,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _sink(args, store, out)
             if cmd == "crawl":
                 return _crawl(store, clock, fetcher, out)
+            if cmd == "lookup":
+                return _lookup(args, instance, store, fetcher, out)
             if cmd == "news":
                 return _news(args, store, out)
             return _status(instance, store, clock, out)
@@ -417,6 +420,54 @@ def _crawl(store, clock, fetcher, out):
     return 1 if failed == len(reports) else 0         # one failing source never fails the run; all failing does
 
 
+def _lookup(args, instance, store, fetcher, out):
+    """`lookup SYMBOL`: one retrieval, stored. `lookup list`, `lookup purge SYMBOL...` (dry run unless --yes)."""
+    if args.symbol == "list":
+        rows = store.lookups()
+        if not rows:
+            out("no lookups yet")
+        for r in rows:
+            out(f"{r['looked_up_at'][:19]}Z {r['symbol']:8} {r['provider']}  fetched {r['items_fetched']}, new {r['items_new']}, "
+                f"requests {r['requests']}")
+        return 0
+    if args.symbol == "purge":
+        return _lookup_purge(args, store, out)
+    if args.symbols:
+        out("error: lookup takes one symbol (for `purge`, use: newsfeeder lookup purge SYMBOL...)")
+        return 2
+    limit = lookup_mod.DEFAULT_LIMIT if args.limit is None else args.limit
+    symbol, _ = lookup_mod.eodhd_code(args.symbol)                    # all input checked before the token is read or anything is sent
+    lookup_mod.check_limit(limit)
+    if fetcher is None:
+        fetcher = news_sources.build_fetcher(settings.stored_domains(store),
+                                             resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
+    try:
+        fetcher.check_domain(news_sources.EodhdNewsAdapter.BASE)
+    except FeedError:
+        raise FeedError(f"domain not allowed: {news_sources.EODHD_HOST}; allow it first with: {lookup_mod.ALLOW_COMMAND}") from None
+    r = lookup_mod.run_lookup(store, fetcher, symbol, limit=limit, token=lookup_mod.read_token(instance))
+    out(f"{r.symbol}: fetched {r.fetched}, new {r.new}, duplicate {r.duplicate}"
+        + (f", refused {r.rejected} malformed" if r.rejected else ""))
+    out(f"newest {r.newest or '-'}  oldest {r.oldest or '-'}  requests {r.requests} (about 5 EODHD API calls each)")
+    out(f"note: {r.note}")
+    return 0
+
+
+def _lookup_purge(args, store, out):
+    if args.yes and args.dry_run:
+        out("error: --dry-run and --yes contradict each other")
+        return 2
+    symbols = args.symbols
+    if not symbols:
+        out("error: give at least one symbol: newsfeeder lookup purge SYMBOL... [--yes]")
+        return 2
+    r = lookup_mod.purge(store, symbols, apply=bool(args.yes))
+    out(f"{', '.join(r.symbols)}: {len(r.candidates)} item(s) of source eodhd_news are only about these symbols; "
+        f"{r.kept_shared} kept because another symbol claims them (confidence >= 0.5); other sources are never touched")
+    out(f"deleted {r.deleted}" if r.applied else "dry run: nothing deleted; run again with --yes to delete")
+    return 0
+
+
 def _news(args, store, out):
     kw = {"limit": args.limit}
     if args.window and args.since:
@@ -697,6 +748,12 @@ def build_parser():
     cts.add_parser("set").add_argument("email")
     c = fs.add_parser("crawl", help="fetch every enabled source now")
     c.add_subparsers(dest="crawl_cmd", required=True).add_parser("once")
+    lk = fs.add_parser("lookup", help="ONE explicit EODHD news retrieval of one ticker, stored; `list` shows past lookups, `purge` removes them")
+    lk.add_argument("symbol", help="a US ticker (AAPL, BRK.B), or the word `list` or `purge`")
+    lk.add_argument("symbols", nargs="*", help="with `purge`: the symbols")
+    lk.add_argument("--limit", type=int, help=f"items to fetch, 1-{lookup_mod.MAX_LIMIT} (default {lookup_mod.DEFAULT_LIMIT})")
+    lk.add_argument("--dry-run", action="store_true", help="with `purge`: only count (the default)")
+    lk.add_argument("--yes", action="store_true", help="with `purge`: really delete")
     n = fs.add_parser("news", help="latest stored news, newest first")
     n.add_argument("symbol", nargs="?")
     n.add_argument("--window", help=f"one of {', '.join(WINDOWS)}")

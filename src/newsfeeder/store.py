@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS items (
     source TEXT NOT NULL, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
     published_at TEXT, published_tz TEXT, fetched_at TEXT NOT NULL,
     sort_at TEXT NOT NULL,                       -- COALESCE(published_at, fetched_at), the window/cursor key
-    raw_hash TEXT NOT NULL, lang TEXT, status TEXT NOT NULL DEFAULT 'new'
+    raw_hash TEXT NOT NULL, lang TEXT, status TEXT NOT NULL DEFAULT 'new',
+    provider_meta TEXT      -- nullable JSON: a vendor's own tags and scores (vendor inputs, never facts); NULL for crawled items
 );
 CREATE TABLE IF NOT EXISTS item_tickers (
     item_id INTEGER NOT NULL REFERENCES items(id), ticker TEXT, method TEXT NOT NULL, confidence REAL NOT NULL,
@@ -76,6 +77,12 @@ CREATE TABLE IF NOT EXISTS outbox (
     event_time TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (kind, subject, ref)
 );
 CREATE TABLE IF NOT EXISTS outbox_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- One row per `newsfeeder lookup SYMBOL` (append-only): what an explicit one-time retrieval fetched and cost. It is a log, not a
+-- subscription: nothing here is read by the crawler.
+CREATE TABLE IF NOT EXISTS adhoc_lookups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, looked_up_at TEXT NOT NULL, provider TEXT NOT NULL,
+    items_fetched INTEGER NOT NULL, items_new INTEGER NOT NULL, requests INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS items_published ON items (published_at);
 CREATE INDEX IF NOT EXISTS items_sort ON items (sort_at, id);
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at, id);
@@ -83,8 +90,8 @@ CREATE INDEX IF NOT EXISTS items_source_time ON items (source, published_at);
 CREATE INDEX IF NOT EXISTS items_title_source ON items (title, source, published_at);
 CREATE INDEX IF NOT EXISTS item_tickers_ticker ON item_tickers (ticker, item_id);
 """
-TABLES = ("items", "item_tickers", "settings", "settings_history", "lists", "list_members", "lists_history", "source_health", "outbox", "outbox_state")
-METHODS = ("source_meta", "watchlist_match", "reader", "manual")
+TABLES = ("items", "item_tickers", "settings", "settings_history", "lists", "list_members", "lists_history", "source_health", "outbox", "outbox_state", "adhoc_lookups")
+METHODS = ("source_meta", "watchlist_match", "reader", "manual", "provider_symbols", "provider_symbols_secondary")
 WINDOWS = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "1d": timedelta(days=1),
            "1w": timedelta(weeks=1), "1mo": timedelta(days=30), "1y": timedelta(days=365)}
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -169,6 +176,13 @@ class NewsStore:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        self._upgrade()
+
+    def _upgrade(self) -> None:
+        """An older file gains what a newer version added (the tables above are CREATE IF NOT EXISTS; a column needs ALTER)."""
+        if "provider_meta" not in {r[1] for r in self.db.execute("PRAGMA table_info(items)")}:
+            self.db.execute("ALTER TABLE items ADD COLUMN provider_meta TEXT")
+            self.db.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -181,12 +195,21 @@ class NewsStore:
         """Raises ConfigError when a held writer lock was lost (Postgres only; SQLite has none)."""
 
     # whole-table export/import, for `newsfeeder db migrate` (migrate.py) ------------------------------------
+    def _table_columns(self, table: str) -> set:
+        return {r[1] for r in self.db.execute(f"PRAGMA table_info({_table(table)})")}
+
     def table_count(self, table: str) -> int:
+        if not self._table_columns(table):          # a table a read-only old file never had (opened without upgrade)
+            return 0
         return self.db.execute(f"SELECT COUNT(*) FROM {_table(table)}").fetchone()[0]
 
     def stream_rows(self, table: str, columns, order: str, size: int = 5000):
         """Rows of `table` (tuples of `columns`) in `order`, in batches, without holding the table in memory."""
-        cur = self.db.execute(f"SELECT {', '.join(columns)} FROM {_table(table)} ORDER BY {order}")
+        have = self._table_columns(table)
+        if not have:
+            return
+        cols = ", ".join(c if c in have else f"NULL AS {c}" for c in columns)     # a column an old file lacks reads as NULL
+        cur = self.db.execute(f"SELECT {cols} FROM {_table(table)} ORDER BY {order}")
         while batch := cur.fetchmany(size):
             yield [tuple(r) for r in batch]
 
@@ -208,10 +231,11 @@ class NewsStore:
 
     # writes -------------------------------------------------------------------------------------------------
     def add_item(self, *, source, url, title, body, published_at, published_tz, fetched_at, lang=None,
-                 tags=None, filing=None) -> tuple[int, bool]:
+                 tags=None, filing=None, provider_meta=None) -> tuple[int, bool]:
         """Store one item; (id, created). A repeat of a normalised URL, or of title+source+published time, returns
         the existing id with created False. `tags` ([(ticker, method, confidence)]) are stored in the same transaction as the
-        item; with an event sink configured the item's facts join that transaction too (`filing`: {accession, form})."""
+        item; with an event sink configured the item's facts join that transaction too (`filing`: {accession, form}).
+        `provider_meta` (a dict, or None) is a vendor's own tags and scores, stored as JSON text next to the item."""
         nurl = normalise_url(url)
         title, body = _clean(title, TITLE_MAX).strip(), _clean(body, BODY_MAX)
         pub = _input_time(published_at) if published_at is not None else None
@@ -229,11 +253,13 @@ class NewsStore:
                 return row["id"], False
             raw_hash = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()
             with self.db:
-                item_id = self._insert_item((source, nurl, title, body, pub, published_tz, fetched, pub or fetched, raw_hash, lang))
+                item_id = self._insert_item((source, nurl, title, body, pub, published_tz, fetched, pub or fetched, raw_hash, lang,
+                                         json.dumps(provider_meta, sort_keys=True) if provider_meta else None))
                 if tags is not None:
                     self._tag_rows(item_id, self._norm_tags(item_id, tags))
                 if self.sink_config() is not None:
-                    self._enqueue(sink.item_facts(item_id, source, nurl, _parse_any(pub or fetched), pub is None, tags, filing))
+                    strong = [t for t in (tags or []) if t[2] >= 0.5]       # hint tickers (provider secondary, 0.3) are stored but never published as facts
+                    self._enqueue(sink.item_facts(item_id, source, nurl, _parse_any(pub or fetched), pub is None, strong, filing))
             return item_id, True
 
     def _merge_duplicate(self, row, tags, filing) -> None:
@@ -253,8 +279,8 @@ class NewsStore:
     def _insert_item(self, values) -> int:
         """Insert one item row (and, on SQLite, its FTS5 row); returns the new id. Runs inside the caller's transaction."""
         cur = self.db.execute(
-            "INSERT INTO items (source, url, title, body, published_at, published_tz, fetched_at, sort_at, raw_hash, lang)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)", values)
+            "INSERT INTO items (source, url, title, body, published_at, published_tz, fetched_at, sort_at, raw_hash, lang, provider_meta)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)", values)
         item_id = cur.lastrowid
         self.db.execute("INSERT INTO items_fts (rowid, title, body) VALUES (?,?,?)", (item_id, values[2], values[3]))
         return item_id
@@ -371,7 +397,8 @@ class NewsStore:
         return {"id": r["id"], "source": r["source"], "url": r["url"], "title": r["title"], "body": r["body"],
                 "published_at": r["published_at"], "published_tz": r["published_tz"], "fetched_at": r["fetched_at"],
                 "lang": r["lang"], "status": r["status"], "time_estimated": r["published_at"] is None,
-                "tickers": self._tickers(r["id"])}
+                "tickers": self._tickers(r["id"]),
+                "provider_meta": json.loads(r["provider_meta"]) if "provider_meta" in r.keys() and r["provider_meta"] else None}
 
     def get(self, item_id: int) -> dict | None:
         with self._lock:
@@ -461,6 +488,63 @@ class NewsStore:
         with self._lock:
             return {r["source"]: r["n"] for r in self.db.execute(
                 "SELECT source, COUNT(*) AS n FROM items GROUP BY source ORDER BY source")}
+
+    # one-time lookups (lookup.py): the log and the explicit purge --------------------------------------------------------
+    def record_lookup(self, symbol, provider, items_fetched, items_new, requests, at=None) -> int:
+        """Append one row to the lookup log (never updated or deleted); returns its id."""
+        stamp = _input_time(at or self.clock.now())
+        with self._lock, self.db:
+            self.db.execute("INSERT INTO adhoc_lookups (symbol, looked_up_at, provider, items_fetched, items_new, requests)"
+                            " VALUES (?,?,?,?,?,?)", (symbol, stamp, provider, int(items_fetched), int(items_new), int(requests)))
+            return self.db.execute("SELECT MAX(id) FROM adhoc_lookups").fetchone()[0]
+
+    def lookups(self, symbol=None, limit=50) -> list[dict]:
+        """The lookup log, newest first."""
+        where, args = ("WHERE symbol = ? ", [symbol.upper()]) if symbol else ("", [])
+        with self._lock:
+            rows = self.db.execute(f"SELECT * FROM adhoc_lookups {where}ORDER BY id DESC LIMIT ?",
+                                   args + [max(1, min(int(limit), 500))]).fetchall()
+        return [{k: r[k] for k in ("id", "symbol", "looked_up_at", "provider", "items_fetched", "items_new", "requests")} for r in rows]
+
+    def lookup_purge_ids(self, symbols, source) -> tuple[list[int], int]:
+        """(ids that may go, count kept because another symbol claims them). An item of `source` is purgeable when it is tagged
+        (method provider_symbols, confidence >= 0.5) to one of `symbols` and to no ticker outside `symbols` at confidence >= 0.5
+        (any method, so a rule match on a watched ticker protects it too)."""
+        marks = ",".join("?" * len(symbols))
+        with self._lock:
+            claimed = [r[0] for r in self.db.execute(
+                "SELECT DISTINCT i.id FROM items i JOIN item_tickers t ON t.item_id = i.id WHERE i.source = ? AND "
+                f"t.method = 'provider_symbols' AND t.confidence >= 0.5 AND t.ticker IN ({marks}) ORDER BY i.id", [source, *symbols])]
+            shared = {r[0] for r in self.db.execute(
+                "SELECT DISTINCT t.item_id FROM item_tickers t JOIN items i ON i.id = t.item_id WHERE i.source = ? AND "
+                f"t.ticker IS NOT NULL AND t.confidence >= 0.5 AND t.ticker NOT IN ({marks})", [source, *symbols])}
+        ids = [i for i in claimed if i not in shared]
+        return ids, len(claimed) - len(ids)
+
+    def _delete_search_rows(self, item_id) -> None:
+        self.db.execute("DELETE FROM items_fts WHERE rowid = ?", (item_id,))
+
+    def delete_items(self, ids, source) -> int:
+        """The one explicit deletion of news (`newsfeeder lookup purge`): items of `source` only, with their tags, search rows and
+        pending outbox facts. Anything not of `source` is left alone whatever the ids say. Returns how many items went."""
+        n = 0
+        with self._lock, self.db:
+            for i in ids:
+                if self.db.execute("SELECT 1 FROM items WHERE id = ? AND source = ?", (i, source)).fetchone() is None:
+                    continue
+                self._delete_search_rows(i)
+                self.db.execute("DELETE FROM item_tickers WHERE item_id = ?", (i,))
+                self.db.execute("DELETE FROM facts WHERE item_id = ?", (i,))
+                self.db.execute("DELETE FROM outbox WHERE kind = 'news_item' AND ref = ?", (str(i),))
+                self.db.execute("DELETE FROM items WHERE id = ?", (i,))
+                n += 1
+        return n
+
+    def audit_purge(self, actor, reason, subject, old, new) -> None:
+        """One history row (the lists_history table, subject `lookup-purge:...`) for a purge."""
+        with self._lock, self.db:
+            self.db.execute("INSERT INTO lists_history (at, actor, reason, subject, old_value, new_value) VALUES (?,?,?,?,?,?)",
+                            (fmt_time(self.clock.now()), actor, reason, subject, old, new))
 
     # settings (the user's choices) --------------------------------------------------------------------------
     def get_setting(self, key: str, default=None):

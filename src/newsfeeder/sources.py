@@ -33,8 +33,8 @@ _WS_RE = re.compile(r"\s+")
 @dataclass(frozen=True)
 class Request:
     url: str
-    params: dict = field(default_factory=dict)
-    headers: dict = field(default_factory=dict)
+    params: dict = field(default_factory=dict, repr=False)      # may carry an API key: never in a repr, log or traceback
+    headers: dict = field(default_factory=dict, repr=False)     # same
     symbol: str | None = None     # set when the request is for one watchlist symbol
 
 
@@ -49,6 +49,7 @@ class RawItem:
     tickers: list[str] = field(default_factory=list)   # source metadata tickers (method source_meta)
     lang: str | None = None
     filing: dict | None = None     # {accession, form} from structured fields (SEC feed only); never from the title
+    provider_meta: dict | None = None   # a vendor's own tags/scores/symbols (EODHD lookup only): vendor inputs, never facts
 
 
 @dataclass
@@ -262,6 +263,67 @@ class FinnhubAdapter(Adapter):
                 when = None
             out.append(RawItem(source, r["url"], title, clean_text(r.get("summary"), MAX_BODY), when,
                                "UTC" if when else None, [request.symbol]))
+        return out
+
+
+EODHD_SOURCE = "eodhd_news"
+EODHD_HOST = "eodhd.com"
+_VENDOR_SYMBOL = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,15}\Z")
+_SENTIMENT_KEYS = ("polarity", "neg", "neu", "pos")
+MAX_META_TAGS, MAX_META_SYMBOLS, MAX_META_TAG_LEN = 50, 100, 60
+
+
+def _eodhd_meta(r: dict) -> dict:
+    """The vendor's tags, sentiment and symbols, cleaned: short plain strings and finite numbers only."""
+    def strings(value, limit, size, pattern=None):
+        out = []
+        for v in value if isinstance(value, list) else []:
+            t = clean_text(v, size) if isinstance(v, str) else ""
+            t = t.upper() if pattern else t
+            if t and (pattern is None or pattern.match(t)) and t not in out:
+                out.append(t)
+        return out[:limit]
+    sent = r.get("sentiment") if isinstance(r.get("sentiment"), dict) else {}
+    scores = {k: float(sent[k]) for k in _SENTIMENT_KEYS if isinstance(sent.get(k), (int, float)) and not isinstance(sent.get(k), bool)
+              and abs(float(sent[k])) < 1e9}
+    return {"vendor": "eodhd", "tags": strings(r.get("tags"), MAX_META_TAGS, MAX_META_TAG_LEN),
+            "sentiment": scores, "symbols": strings(r.get("symbols"), MAX_META_SYMBOLS, 16, _VENDOR_SYMBOL)}
+
+
+class EodhdNewsAdapter(Adapter):
+    """EODHD `/api/news` for ONE ticker, used by the explicit one-time lookup (lookup.py). Deliberately NOT in `ADAPTERS` and not
+    an example source: it cannot be enabled, scheduled or crawled. params: code (EODHD code, e.g. AAPL.US), limit, api_token
+    (the secret; it goes only in the request params, which are never printed). `rejected` counts items refused by the last parse."""
+    per_symbol = False
+    BASE = f"https://{EODHD_HOST}/api/news"
+
+    def __init__(self):
+        self.rejected = 0
+
+    def requests(self, params, symbols):
+        token = params.get("api_token")
+        token = token() if callable(token) else token
+        if not token:
+            raise FeedError("eodhd needs an API token")
+        return [Request(self.BASE, {"s": params["code"], "limit": str(params["limit"]), "fmt": "json", "api_token": token})]
+
+    def parse(self, request, text, source):
+        try:
+            rows = json.loads(text)
+        except ValueError as e:
+            raise FeedError(f"{source}: unreadable response; nothing stored") from e
+        if not isinstance(rows, list):
+            raise FeedError(f"{source}: unexpected response (not a list); nothing stored")
+        out, self.rejected = [], 0
+        for r in rows:
+            link = r.get("link") if isinstance(r, dict) else None
+            title = clean_text(r.get("title"), MAX_TITLE) if isinstance(r, dict) else ""
+            if not title or not _http_url(link):
+                self.rejected += 1
+                continue
+            when = _dt(r.get("date")) if r.get("date") else None
+            out.append(RawItem(source, link, title, clean_text(r.get("content"), MAX_BODY), when, "UTC" if when else None,
+                               provider_meta=_eodhd_meta(r)))
         return out
 
 

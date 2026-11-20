@@ -118,7 +118,7 @@ def test_tickers_and_filters(store):
 def test_item_fields_are_exactly_the_designed_ones(store):
     i, _ = add(store, 1, T0)
     assert set(store.get(i)) == {"id", "source", "url", "title", "body", "published_at", "published_tz", "fetched_at",
-                                 "lang", "status", "time_estimated", "tickers"}
+                                 "lang", "status", "time_estimated", "tickers", "provider_meta"}
     assert store.get(999) is None
 
 

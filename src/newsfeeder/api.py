@@ -47,8 +47,9 @@ QUERY_MAX = 200
 CURSOR_MAX = 200
 # The closed set of fields an item carries out of the API (design: source, URL, times, tickers with method/confidence).
 ITEM_FIELDS = ("id", "source", "url", "title", "body", "published_at", "published_tz", "fetched_at", "lang",
-               "time_estimated", "tickers")
+               "time_estimated", "tickers", "provider_meta")
 TICKER_FIELDS = ("ticker", "method", "confidence")
+LOOKUP_FIELDS = ("id", "symbol", "looked_up_at", "provider", "items_fetched", "items_new", "requests")
 SOURCE_FIELDS = ("source", "items", "last_ok", "last_at", "ok", "detail")
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.:\-]{0,39}$")
@@ -146,6 +147,7 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/sources", "sources", SCOPE),
     _route("GET", f"{P}/lists", "lists", SCOPE),
     _route("GET", f"{P}/lists/{{name}}", "list_one", SCOPE),
+    _route("GET", f"{P}/lookup", "lookups", SCOPE),      # the log of one-time lookups; running one is a CLI action, never a route
 )
 
 
@@ -157,6 +159,9 @@ def public_item(row) -> dict:
     """An item reduced to ITEM_FIELDS, with times as ISO text. Whatever else the store row holds stays behind."""
     out = {k: _iso(row.get(k)) for k in ITEM_FIELDS if k != "tickers"}
     out["tickers"] = [{k: t.get(k) for k in TICKER_FIELDS} for t in (row.get("tickers") or [])]
+    # a vendor's own tags and scores (EODHD lookups only), labelled by `vendor`: a model's output, never a fact; null for crawled items
+    meta = row.get("provider_meta")
+    out["provider_meta"] = dict(meta) if isinstance(meta, dict) and meta.get("vendor") else None
     return out
 
 
@@ -408,6 +413,13 @@ class NewsApp:
         full = lists_mod.members(self.ctx.store, name, history == "true")
         return {"name": row["name"], "description": row["description"], "created_at": row["created_at"],
                 "legacy": row["legacy"], "symbols": lists_mod.list_symbols(self.ctx.store, name), "members": full}
+
+    def _h_lookups(self, params, query):
+        """The log of one-time ticker lookups (`newsfeeder lookup SYMBOL`), newest first. Read-only: a lookup is run at the CLI."""
+        _unknown(query, {"symbol", "limit"})
+        symbol = _symbol(query["symbol"]) if "symbol" in query else None
+        rows = self.ctx.store.lookups(symbol=symbol, limit=_limit(query))
+        return {"lookups": [{k: r[k] for k in LOOKUP_FIELDS} for r in rows]}
 
     def _h_sources(self, params, query):
         _unknown(query, set())

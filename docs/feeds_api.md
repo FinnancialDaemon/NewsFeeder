@@ -5,7 +5,8 @@ dashboard. newsfeeder is a standalone project; it imports nothing from the tradi
 Design background and decisions: `docs/feeds.md`. If this file and the code disagree, the code wins; fix this file
 (`src/newsfeeder/api.py`, `store.py`, `auth.py`, `daemon.py`, `config.py`).
 
-The API is read-only. There is no write route (every other method is 405). The contract below is the one the news
+The API is read-only. There is no write route (every other method is 405), and that includes the one-time ticker lookup: it is run
+at the CLI (`newsfeeder lookup SYMBOL`), the API only lists the log of past lookups (`GET /v1/lookup`). The contract below is the one the news
 daemon had inside the trading system (`/v1/...`, same routes, fields, errors); what changed is only where it lives,
 how it is started, and how tokens are made (sections 1, 2 and 10).
 
@@ -152,6 +153,16 @@ No parameters. The user's named ticker lists (plain lists, no levels), sorted by
 
 `symbols` is always the current members, sorted. Unknown or malformed name: 404. A symbol may be in several lists; the crawler tags and fetches it once.
 
+### GET /v1/lookup
+
+Parameters: `symbol` (optional, same rule as `ticker`), `limit` (1-200, default 50). The log of one-time lookups (`newsfeeder lookup SYMBOL`), newest first. Closed set `LOOKUP_FIELDS`:
+
+```json
+{"lookups": [{"id": 3, "symbol": "AAPL", "looked_up_at": "...Z", "provider": "eodhd", "items_fetched": 50, "items_new": 12, "requests": 1}]}
+```
+
+The log is append-only. A lookup is not a subscription: it creates no source, list or schedule. POST here is 405 like everywhere else; there is no lookup write route.
+
 ## 5. Response shapes
 
 Every JSON body, success or error, carries:
@@ -177,6 +188,7 @@ Every JSON body, success or error, carries:
 | `lang` | string or null | |
 | `time_estimated` | bool | true when `published_at` is null (window and ordering used `fetched_at`) |
 | `tickers` | list of TICKER | possibly empty |
+| `provider_meta` | object or null | only for items stored by a one-time lookup: `{"vendor": "eodhd", "tags": [...], "sentiment": {"polarity", "neg", "neu", "pos"}, "symbols": ["AAPL.US", ...]}`. The vendor's own labels and model scores: **vendor inputs, not facts**; `tags` are outside text (untrusted). `null` for every crawled item. |
 
 Nothing else leaves the API: the store's internal `status`, `raw_hash` and `sort_at` are not returned (`public_item` copies only the listed fields).
 
@@ -187,6 +199,8 @@ Nothing else leaves the API: the store's internal `status`, `raw_hash` and `sort
 | `ticker` | string or null | null = an item that matched no watchlist symbol (broad market news is kept); that tag has method `watchlist_match` and confidence 0.0 |
 | `method` | string | `source_meta` (1.0), `watchlist_match` (0.9 for cashtag/parenthesised/exchange-prefixed, 0.8 bare symbol), `reader` (reserved, never written by this feeder), `manual` (allowed by the store, no CLI sets it) |
 | `confidence` | float | 0 to 1; list is ordered by confidence descending. The 0.7 name match is also `watchlist_match`. |
+
+Items from a one-time lookup (source `eodhd_news`) also carry `provider_symbols` (the looked-up symbol: 1.0 when it is the sole or first entry of the vendor's `symbols`, else 0.5 = mentioned among others) and `provider_symbols_secondary` (0.3, every other symbol the vendor lists).
 
 A tag is a hint from rules, not a fact: a wrong tag is possible. Confidence levels come from `feeds/tagging.py` (design: `feeds.md`).
 

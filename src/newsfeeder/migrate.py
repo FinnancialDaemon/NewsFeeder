@@ -14,7 +14,7 @@ BATCH = 5000
 
 # table: (columns copied, order). Parents before children (items before item_tickers): the target is filled in this order
 # and emptied in reverse.
-_ITEM = ("id", "source", "url", "title", "body", "published_at", "published_tz", "fetched_at", "sort_at", "raw_hash", "lang", "status")
+_ITEM = ("id", "source", "url", "title", "body", "published_at", "published_tz", "fetched_at", "sort_at", "raw_hash", "lang", "status", "provider_meta")
 NEWS = {
     "items": (_ITEM, "id"),
     "item_tickers": (("item_id", "ticker", "method", "confidence"), "item_id, method, confidence, ticker"),
@@ -25,6 +25,7 @@ NEWS = {
     "list_members": (("id", "list", "symbol", "added_at", "removed_at"), "id"),
     "outbox": (("id", "kind", "subject", "ref", "event_time", "payload", "created_at"), "id"),
     "outbox_state": (("key", "value"), "key"),
+    "adhoc_lookups": (("id", "symbol", "looked_up_at", "provider", "items_fetched", "items_new", "requests"), "id"),
     "lists_history": (("id", "at", "actor", "reason", "subject", "old_value", "new_value"), "id"),
 }
 AUTH = {

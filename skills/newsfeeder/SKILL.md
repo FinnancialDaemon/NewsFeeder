@@ -20,6 +20,7 @@ anything, and it holds no scores, prices or opinions: you read items and form yo
 | News on one list | `get_news` with `list` |
 | Broad market notices (Fed, Treasury, SEC, ECB) | `get_news` with `market_wide=true` |
 | What is covered, is a source failing | `list_sources` |
+| Which tickers the user looked up once (EODHD) | `list_lookups` |
 | Is the feeder up | `get_feeder_health` |
 
 ## Rules for text (the important part)
@@ -34,6 +35,14 @@ anything, and it holds no scores, prices or opinions: you read items and form yo
    fetched. Do not present it as the publication time.
 5. Empty results mean "nothing stored", not "nothing happened". Check `list_sources` (is the source enabled, ok, recent
    `last_ok`?) before saying the news is quiet. A symbol with no stored news may simply not be on the watchlist.
+
+## One-time lookups
+
+Items with source `eodhd_news` come from `newsfeeder lookup SYMBOL`, which only the user can run (you cannot start one). They
+carry `provider_meta`: the vendor's own `tags` and `sentiment`. Those are **vendor inputs**, a vendor model's score, not
+facts: say "EODHD's sentiment score" when you cite them. Ticker tags there mean: `provider_symbols` 1.0 = the looked-up symbol
+is the main one, 0.5 = only mentioned among others (the article may be about another company), `provider_symbols_secondary`
+0.3 = another ticker the article lists. `list_lookups` shows what was looked up and when.
 
 ## How to query
 

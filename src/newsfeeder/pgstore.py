@@ -43,9 +43,25 @@ class PostgresNewsStore(NewsStore):
 
     def _insert_item(self, values) -> int:
         row = self.db.execute(
-            "INSERT INTO items (source, url, title, body, published_at, published_tz, fetched_at, sort_at, raw_hash, lang)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id", values).fetchone()
+            "INSERT INTO items (source, url, title, body, published_at, published_tz, fetched_at, sort_at, raw_hash, lang, provider_meta)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id", values).fetchone()
         return row[0]
+
+    def _table_columns(self, table: str) -> set:
+        """The columns of `table` in this instance's schema (the base class asks SQLite's PRAGMA)."""
+        rows = self.db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ?",
+                               (self.schema, _table(table))).fetchall()
+        return {r[0] for r in rows}
+
+    def _delete_search_rows(self, item_id) -> None:
+        """Postgres keeps its search index as a generated column of the item row: nothing to delete."""
+
+    def record_lookup(self, symbol, provider, items_fetched, items_new, requests, at=None) -> int:
+        from newsfeeder.store import _input_time
+        with self._lock, self.db:
+            return self.db.execute(
+                "INSERT INTO adhoc_lookups (symbol, looked_up_at, provider, items_fetched, items_new, requests) VALUES (?,?,?,?,?,?) RETURNING id",
+                (symbol, _input_time(at or self.clock.now()), provider, int(items_fetched), int(items_new), int(requests))).fetchone()[0]
 
     def _search_rows(self, words, limit):
         """The search layer of this backend: the generated tsvector `items.fts` (GIN index). Every word is a phrase query
@@ -57,7 +73,11 @@ class PostgresNewsStore(NewsStore):
 
     # migration hooks ------------------------------------------------------------------------------------------
     def stream_rows(self, table, columns, order, size=5000):
-        for batch in self.db.stream(f"SELECT {', '.join(columns)} FROM {_table(table)} ORDER BY {order}", size):
+        have = self._table_columns(table)
+        if not have:                      # a table an old schema never had (a read-only source that was not upgraded)
+            return
+        cols = ", ".join(c if c in have else f"NULL AS {c}" for c in columns)       # a column an old schema lacks reads as NULL
+        for batch in self.db.stream(f"SELECT {cols} FROM {_table(table)} ORDER BY {order}", size):
             yield [tuple(r) for r in batch]
 
     def clear_table(self, table: str) -> None:

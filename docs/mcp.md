@@ -39,6 +39,7 @@ agent learns how to read the results.
 | `list_sources` | `GET /v1/sources` | none |
 | `list_lists` | `GET /v1/lists` | none |
 | `get_list` | `GET /v1/lists/{name}` | `name`, `history` |
+| `list_lookups` | `GET /v1/lookup` | `symbol`, `limit` (the log of one-time lookups; running one is CLI-only) |
 | `get_feeder_health` | `GET /v1/health` | none |
 
 A test checks that every REST route has a tool or a written reason in `NOT_EXPOSED`, so a new route cannot appear
