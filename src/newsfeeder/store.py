@@ -563,9 +563,12 @@ class NewsStore:
         with self._lock, self.db:
             for r in rows:
                 norm = None if r.get("vendor_norm") is None else float(r["vendor_norm"])
-                last = self.db.execute("SELECT count, vendor_norm FROM news_counts WHERE symbol = ? AND day = ? ORDER BY id DESC LIMIT 1",
+                last = self.db.execute("SELECT count, vendor_norm, suspect_outage FROM news_counts WHERE symbol = ? AND day = ? ORDER BY id DESC LIMIT 1",
                                        (r["symbol"], r["day"])).fetchone()
-                if last is not None and int(last["count"]) == int(r["count"]) and \
+                # a flag that turns ON is a change (another ticker's revision can make the whole day an outage); one that would turn off is not
+                # (a run over fewer tickers cannot tell), so a stored flag is never cleared without a new count
+                flag_on = bool(r.get("suspect_outage")) and not (last is not None and last["suspect_outage"])
+                if last is not None and not flag_on and int(last["count"]) == int(r["count"]) and \
                         (last["vendor_norm"] is None) == (norm is None) and (norm is None or float(last["vendor_norm"]) == norm):
                     unchanged += 1
                     continue

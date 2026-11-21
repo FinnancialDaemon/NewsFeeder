@@ -157,6 +157,19 @@ def test_unchanged_count_adds_no_row_and_a_revision_adds_one(store):
     assert add(store, "XLE", "2026-11-19", 7, norm=None) == (1, 0)
 
 
+def test_a_suspect_outage_flag_that_turns_on_is_a_new_version_even_with_the_same_count(store):
+    """Day D: XLE 3 and XLK 0 (no outage). Later XLE is revised to 0: now every ticker has 0, so XLK's unchanged row must carry the flag too."""
+    t1 = store.clock.now()
+    add(store, "XLK", "2026-11-19", 0, at=t1)
+    t2 = t1 + timedelta(hours=1)
+    assert add(store, "XLK", "2026-11-19", 0, at=t2, suspect=True) == (1, 0)
+    assert rows(store, "XLK")[0]["suspect_outage"] == 1
+    assert rows(store, "XLK", as_of=t1 + timedelta(minutes=1))[0]["suspect_outage"] == 0     # the older version is still what was known then
+    t3 = t2 + timedelta(hours=1)
+    assert add(store, "XLK", "2026-11-19", 0, at=t3, suspect=False) == (0, 1)                # a run over fewer tickers never clears a flag by itself
+    assert rows(store, "XLK")[0]["suspect_outage"] == 1
+
+
 def test_point_in_time_read_returns_the_older_version(store):
     t1 = store.clock.now()
     add(store, "XLE", "2026-11-19", 5, at=t1)
@@ -697,7 +710,7 @@ def test_rest_contract_fields_sorting_and_note(api):
     add(s, "XLK", "2026-11-19", 4, retro=True)
     add(s, "XLE", "2026-11-20", 2, norm=None)
     add(s, "XLE", "2026-11-19", 3, suspect=True)
-    status, body = get("/v1/counts?symbols=xle,XLK")
+    status, body = get("/v1/counts?symbols=xle,XLK&from=2026-11-01")
     assert status == 200
     assert [(r["symbol"], r["day"]) for r in body["counts"]] == [("XLE", "2026-11-19"), ("XLE", "2026-11-20"), ("XLK", "2026-11-19")]
     r0, r1, r2 = body["counts"]
@@ -717,7 +730,7 @@ def test_rest_date_range_and_as_of(api):
     assert get("/v1/counts?symbols=XLE&from=2026-11-15")[1]["counts"][0]["count"] == 8
     old = get("/v1/counts?symbols=XLE&from=2026-11-15&as_of=2026-11-20T23:00:00Z")[1]
     assert old["counts"][0]["count"] == 5 and old["as_of"].startswith("2026-11-20T23:00:00")
-    assert get("/v1/counts?symbols=XLE&as_of=2026-11-20T21:00:00%2B00:00")[1]["counts"] == []
+    assert get("/v1/counts?symbols=XLE&from=2026-11-15&as_of=2026-11-20T21:00:00%2B00:00")[1]["counts"] == []
 
 
 @pytest.mark.parametrize("query", [
@@ -734,7 +747,7 @@ def test_rest_validation_errors_are_422(api, query):
 
 def test_rest_accepts_exactly_100_symbols_and_400_days(api):
     _, get = api
-    assert get("/v1/counts?symbols=" + ",".join(f"S{i}" for i in range(100)))[0] == 200
+    assert get("/v1/counts?from=2026-11-01&symbols=" + ",".join(f"S{i}" for i in range(100)))[0] == 200
     assert get("/v1/counts?symbols=XLE&from=2025-10-16&to=2026-11-20")[0] == 200            # 400 days apart
     assert get("/v1/counts?symbols=XLE&from=2025-10-15&to=2026-11-20")[0] == 422
 
@@ -778,8 +791,8 @@ def test_mcp_get_counts_is_one_get_route():
     assert seen == {"path": "/v1/counts", "method": "GET", "params": {"symbols": "XLE,XLK", "from": "2026-11-01", "to": "2026-11-20",
                                                                       "as_of": "2026-11-20T00:00:00Z"}}
     seen.clear()
-    _call(_rest_for_mcp(handler), "get_counts", {"symbols": "XLE,XLK"})
-    assert seen["params"] == {"symbols": "XLE,XLK"}
+    _call(_rest_for_mcp(handler), "get_counts", {"symbols": "XLE,XLK", "from_day": "2026-11-01"})
+    assert seen["params"] == {"symbols": "XLE,XLK", "from": "2026-11-01"}
 
 
 def test_mcp_end_to_end_over_real_http(tmp_path, store):
@@ -793,9 +806,9 @@ def test_mcp_end_to_end_over_real_http(tmp_path, store):
     th.start()
     try:
         rest = mcp_server.RestClient(f"http://127.0.0.1:{server.server_address[1]}", tok)
-        res = _call(rest, "get_counts", {"symbols": "XLE"})
+        res = _call(rest, "get_counts", {"symbols": "XLE", "from_day": "2026-11-01"})
         assert not res.is_error and json.loads(res.content[0].text)["counts"][0]["count"] == 5
-        bad = _call(rest, "get_counts", {"symbols": "ES=F"})
+        bad = _call(rest, "get_counts", {"symbols": "ES=F", "from_day": "2026-11-01"})
         assert bad.is_error and "HTTP 422" in bad.content[0].text
     finally:
         server.shutdown()
@@ -807,5 +820,10 @@ def test_rest_and_cli_find_class_shares_under_their_stored_name(api, inst):
     s, get = api
     add(s, "BRK-B", "2026-11-19", 5)                                # stored canonical (EODHD uses BRK-B)
     for form in ("BRK.B", "brk-b", "BRK-B"):
-        status, body = get(f"/v1/counts?symbols={form}")
+        status, body = get(f"/v1/counts?from=2026-11-01&symbols={form}")
         assert status == 200 and [r["symbol"] for r in body["counts"]] == ["BRK-B"]
+
+
+def test_counts_without_from_is_refused(api):
+    status, body = api[1]("/v1/counts?symbols=XLE")[:2] if False else api[1]("/v1/counts?symbols=XLE")
+    assert status == 422

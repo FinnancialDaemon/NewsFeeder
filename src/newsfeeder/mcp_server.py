@@ -201,9 +201,9 @@ def build_server(rest: RestClient, name: str = "newsfeeder"):
         return go("list_lookups", query={"symbol": symbol, "limit": _limit(limit)})
 
     @server.tool()
-    def get_counts(symbols: list[str] | str, from_day: str | None = None, to_day: str | None = None, as_of: str | None = None) -> str:
+    def get_counts(symbols: list[str] | str, from_day: str, to_day: str | None = None, as_of: str | None = None) -> str:
         """Daily news mention counts per ticker (EODHD, collected by the user's schedule): `symbols` (a list or comma-separated, at most
-        100), optional `from_day`/`to_day` (YYYY-MM-DD, at most 400 days apart), optional `as_of` (ISO time with a zone: the versions
+        100), `from_day` (required, YYYY-MM-DD) and optional `to_day` (at most 400 days apart), optional `as_of` (ISO time with a zone: the versions
         known then, for point-in-time use). Rows: symbol, day, count, vendor_norm, source, ingest_time, retro (backfilled, may carry
         vendor hindsight), suspect_outage (every ticker had 0: a vendor failure, not news). Counts are mention volume, not relevance;
         vendor_norm is a vendor model score, not a fact. Returns JSON text."""

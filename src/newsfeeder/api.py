@@ -446,6 +446,8 @@ class NewsApp:
                     days[name] = datetime.strptime(value, "%Y-%m-%d").date()
                 except ValueError:
                     _fail(422, "invalid_field", f"{name} must be a date YYYY-MM-DD", "feeds request validation")
+        if "from" not in days:
+            _fail(422, "invalid_field", "from is required (an unbounded range could return every stored day)", "feeds request validation")
         if "from" in days and "to" in days:
             if days["from"] > days["to"]:
                 _fail(422, "invalid_field", "from is after to", "feeds request validation")
