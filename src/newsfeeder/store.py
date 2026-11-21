@@ -83,6 +83,14 @@ CREATE TABLE IF NOT EXISTS adhoc_lookups (
     id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, looked_up_at TEXT NOT NULL, provider TEXT NOT NULL,
     items_fetched INTEGER NOT NULL, items_new INTEGER NOT NULL, requests INTEGER NOT NULL
 );
+-- Daily vendor mention counts (counts.py), APPEND-ONLY: one row per version seen of a (symbol, day); a new row only when the count
+-- or the vendor's model score differs from the latest stored version. `vendor_norm` is the vendor's model output, never a fact.
+-- `retro` = backfilled (the vendor may have computed it with hindsight); `suspect_outage` = every requested ticker had 0 that day.
+CREATE TABLE IF NOT EXISTS news_counts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL, vendor_norm REAL,
+    source TEXT NOT NULL, ingest_time TEXT NOT NULL, retro INTEGER NOT NULL DEFAULT 0, suspect_outage INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS news_counts_key ON news_counts (symbol, day, id);
 CREATE INDEX IF NOT EXISTS items_published ON items (published_at);
 CREATE INDEX IF NOT EXISTS items_sort ON items (sort_at, id);
 CREATE INDEX IF NOT EXISTS items_fetched ON items (fetched_at, id);
@@ -90,7 +98,7 @@ CREATE INDEX IF NOT EXISTS items_source_time ON items (source, published_at);
 CREATE INDEX IF NOT EXISTS items_title_source ON items (title, source, published_at);
 CREATE INDEX IF NOT EXISTS item_tickers_ticker ON item_tickers (ticker, item_id);
 """
-TABLES = ("items", "item_tickers", "settings", "settings_history", "lists", "list_members", "lists_history", "source_health", "outbox", "outbox_state", "adhoc_lookups")
+TABLES = ("items", "item_tickers", "settings", "settings_history", "lists", "list_members", "lists_history", "source_health", "outbox", "outbox_state", "adhoc_lookups", "news_counts")
 METHODS = ("source_meta", "watchlist_match", "reader", "manual", "provider_symbols", "provider_symbols_secondary")
 WINDOWS = {"1m": timedelta(minutes=1), "1h": timedelta(hours=1), "1d": timedelta(days=1),
            "1w": timedelta(weeks=1), "1mo": timedelta(days=30), "1y": timedelta(days=365)}
@@ -545,6 +553,49 @@ class NewsStore:
         with self._lock, self.db:
             self.db.execute("INSERT INTO lists_history (at, actor, reason, subject, old_value, new_value) VALUES (?,?,?,?,?,?)",
                             (fmt_time(self.clock.now()), actor, reason, subject, old, new))
+
+    # daily vendor counts (counts.py): append-only versions and the point-in-time read ---------------------------------
+    def add_count_versions(self, rows, *, source, ingest_time, retro) -> tuple[int, int]:
+        """Store each row ({symbol, day, count, vendor_norm, suspect_outage}) as a NEW version only when its count or vendor_norm
+        differs from the latest stored version of that (symbol, day). Returns (new, unchanged). Nothing is updated or deleted."""
+        stamp = _input_time(ingest_time)
+        new = unchanged = 0
+        with self._lock, self.db:
+            for r in rows:
+                norm = None if r.get("vendor_norm") is None else float(r["vendor_norm"])
+                last = self.db.execute("SELECT count, vendor_norm FROM news_counts WHERE symbol = ? AND day = ? ORDER BY id DESC LIMIT 1",
+                                       (r["symbol"], r["day"])).fetchone()
+                if last is not None and int(last["count"]) == int(r["count"]) and \
+                        (last["vendor_norm"] is None) == (norm is None) and (norm is None or float(last["vendor_norm"]) == norm):
+                    unchanged += 1
+                    continue
+                self.db.execute("INSERT INTO news_counts (symbol, day, count, vendor_norm, source, ingest_time, retro, suspect_outage)"
+                                " VALUES (?,?,?,?,?,?,?,?)", (r["symbol"], r["day"], int(r["count"]), norm, source, stamp,
+                                                             1 if retro else 0, 1 if r.get("suspect_outage") else 0))
+                new += 1
+        return new, unchanged
+
+    def counts_asof(self, symbols, day_from=None, day_to=None, as_of=None) -> list[dict]:
+        """The latest version of each (symbol, day) known at `as_of` (ingest_time <= as_of; None = no bound, i.e. the latest), for
+        `symbols` and days day_from..day_to inclusive ('YYYY-MM-DD'), sorted by (symbol, day)."""
+        symbols = list(symbols)
+        if not symbols:
+            return []
+        where, args = [f"c.symbol IN ({','.join('?' * len(symbols))})"], list(symbols)
+        if day_from:
+            where.append("c.day >= ?"); args.append(day_from)
+        if day_to:
+            where.append("c.day <= ?"); args.append(day_to)
+        bound, bargs = "", []
+        if as_of is not None:
+            bound, bargs = " AND d.ingest_time <= ?", [_input_time(as_of)]
+            where.append("c.ingest_time <= ?"); args.append(bargs[0])
+        sql = ("SELECT c.symbol, c.day, c.count, c.vendor_norm, c.source, c.ingest_time, c.retro, c.suspect_outage FROM news_counts c "
+               "WHERE " + " AND ".join(where) + " AND c.id = (SELECT MAX(d.id) FROM news_counts d WHERE d.symbol = c.symbol AND d.day = c.day"
+               + bound + ") ORDER BY c.symbol, c.day")
+        with self._lock:
+            rows = self.db.execute(sql, args + bargs).fetchall()
+        return [{k: r[k] for k in ("symbol", "day", "count", "vendor_norm", "source", "ingest_time", "retro", "suspect_outage")} for r in rows]
 
     # settings (the user's choices) --------------------------------------------------------------------------
     def get_setting(self, key: str, default=None):

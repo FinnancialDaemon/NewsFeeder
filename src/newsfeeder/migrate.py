@@ -26,6 +26,7 @@ NEWS = {
     "outbox": (("id", "kind", "subject", "ref", "event_time", "payload", "created_at"), "id"),
     "outbox_state": (("key", "value"), "key"),
     "adhoc_lookups": (("id", "symbol", "looked_up_at", "provider", "items_fetched", "items_new", "requests"), "id"),
+    "news_counts": (("id", "symbol", "day", "count", "vendor_norm", "source", "ingest_time", "retro", "suspect_outage"), "id"),
     "lists_history": (("id", "at", "actor", "reason", "subject", "old_value", "new_value"), "id"),
 }
 AUTH = {

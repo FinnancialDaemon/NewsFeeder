@@ -4,7 +4,7 @@ Opens `news.db`, serves the read-only news API on 127.0.0.1 and runs the crawler
 re-reads the user's choices from `news.db` (enabled sources and intervals, domain allow-list, watchlist and company
 names, SEC contact), so a CLI change takes effect without a restart. Nothing is crawled until the user enables a
 source. The Finnhub key is read from `<home>/secrets/finnhub.key` (mode 600) by a callable and travels only in a
-request header. SIGTERM/SIGINT stop the server and the crawler cleanly.
+request header. A daily counts job (counts.py) runs in the same loop when the user set a schedule. SIGTERM/SIGINT stop the server and the crawler cleanly.
 """
 import os
 import signal
@@ -19,7 +19,8 @@ from newsfeeder.crawler import Crawler
 from newsfeeder.errors import ConfigError, NewsFeederError
 from newsfeeder.fetch import resolve_contact
 from newsfeeder.sink import Drainer
-from newsfeeder import dbconfig
+from newsfeeder import dbconfig, lookup
+from newsfeeder.counts import CountsJob
 
 SEC_HOST, SEC_MIN_INTERVAL = news_sources.SEC_HOST, news_sources.SEC_MIN_INTERVAL
 TICK_POLL_S = 1.0
@@ -79,8 +80,14 @@ class _SettingsFetcher:
         return self.cfg.fetcher().fetch(req, validators)
 
 
-def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None):
+def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None, counts_job=None):
     crawler = Crawler(store, _SettingsFetcher(cfg), clock, cfg.sources, cfg.watchlist, market=lambda: market_clock.load(store))
+    _crawl_loop(crawler, counts_job, store, stop, poll_s, out, lost)
+
+
+def _crawl_loop(crawler, counts_job, store, stop, poll_s, out, lost=None):
+    """Crawl tick, then the daily counts job (when a schedule is set and due). Each is isolated: a failing counts job never
+    stops the news crawl, and a bad crawl tick never stops the daemon."""
     while not stop.is_set():
         try:
             store.check_writer_lock()        # Postgres: the single-writer lock must still be held, else stop
@@ -94,6 +101,11 @@ def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None):
             crawler.tick()
         except Exception as e:          # a bad tick must not end the daemon
             out(f"crawl tick failed: {type(e).__name__}: {e}")
+        if counts_job is not None:
+            try:
+                counts_job.tick()
+            except Exception as e:      # the job isolates itself; this is the last line of defence
+                out(f"counts job failed: {type(e).__name__}")
         stop.wait(poll_s)
 
 
@@ -125,7 +137,8 @@ def run(instance, out=None, *, port=None, fetcher=None, sink_opener=None, stop=N
         signal.signal(signal.SIGINT, lambda *_: stop.set())
     cfg = StoreSettings(store, finnhub_key_reader(instance), fetcher)
     lost = threading.Event()
-    crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out, lost), name="crawler", daemon=True)
+    counts_job = CountsJob(store, clock, cfg.fetcher, lambda: lookup.read_token(instance), out)
+    crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out, lost, counts_job), name="crawler", daemon=True)
     drain = threading.Thread(target=Drainer(store, opener=sink_opener).run, args=(stop, out), name="sink-drain", daemon=True)
     serving = threading.Thread(target=server.serve_forever, name="newsfeeder-api", daemon=True)
     bound = server.server_address[1]

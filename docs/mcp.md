@@ -39,6 +39,7 @@ agent learns how to read the results.
 | `list_sources` | `GET /v1/sources` | none |
 | `list_lists` | `GET /v1/lists` | none |
 | `get_list` | `GET /v1/lists/{name}` | `name`, `history` |
+| `get_counts` | `GET /v1/counts` | `symbols` (list or comma text), `from_day`, `to_day`, `as_of` (daily vendor mention counts; collecting is CLI/daemon-only) |
 | `list_lookups` | `GET /v1/lookup` | `symbol`, `limit` (the log of one-time lookups; running one is CLI-only) |
 | `get_feeder_health` | `GET /v1/health` | none |
 

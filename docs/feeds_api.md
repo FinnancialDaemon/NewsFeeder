@@ -163,6 +163,19 @@ Parameters: `symbol` (optional, same rule as `ticker`), `limit` (1-200, default 
 
 The log is append-only. A lookup is not a subscription: it creates no source, list or schedule. POST here is 405 like everywhere else; there is no lookup write route.
 
+### GET /v1/counts
+
+Parameters: `symbols` (required, comma-separated, 1-100, same rule as `ticker`), `from` / `to` (optional dates `YYYY-MM-DD`, at most 400 days apart), `as_of` (optional ISO 8601 time with a zone: the versions known then; default the latest). Daily vendor mention counts (EODHD), the latest version of each (symbol, day) with `ingest_time <= as_of`, sorted by (symbol, day). A symbol or day with nothing stored is simply absent (never 0).
+
+```json
+{"counts": [{"symbol": "XLE", "day": "2026-11-20", "count": 9, "vendor_norm": 0.12, "vendor": "eodhd", "source": "eodhd_sentiments",
+             "ingest_time": "2026-11-20T22:00:00.000000Z", "retro": false, "suspect_outage": false}],
+ "as_of": "2026-11-20T22:05:00+00:00",
+ "note": "vendor mention counts, not relevance; vendor_norm is a vendor model score, not a fact"}
+```
+
+`retro: true` = backfilled (the vendor may have computed it with hindsight; not point-in-time). `suspect_outage: true` = every requested ticker had 0 that day (a vendor failure, not "no news"). `vendor_norm` may be null. Errors: 422 for a bad or missing `symbols`, a bad date or `as_of`, an unknown parameter, more than 100 symbols or a range over 400 days; POST is 405. Collection is a CLI/daemon action (`newsfeeder counts ...`).
+
 ## 5. Response shapes
 
 Every JSON body, success or error, carries:

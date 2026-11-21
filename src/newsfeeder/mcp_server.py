@@ -37,6 +37,7 @@ TOOLS = (
     Tool("list_lists", "/v1/lists"),
     Tool("get_list", "/v1/lists/{name}"),
     Tool("list_lookups", "/v1/lookup"),
+    Tool("get_counts", "/v1/counts"),
     Tool("get_feeder_health", "/v1/health"),
 )
 BY_NAME = {t.name: t for t in TOOLS}
@@ -198,6 +199,16 @@ def build_server(rest: RestClient, name: str = "newsfeeder"):
         source `eodhd_news` and a `provider_meta` field: the vendor's own tags and sentiment, vendor inputs and not facts.
         Returns JSON text."""
         return go("list_lookups", query={"symbol": symbol, "limit": _limit(limit)})
+
+    @server.tool()
+    def get_counts(symbols: list[str] | str, from_day: str | None = None, to_day: str | None = None, as_of: str | None = None) -> str:
+        """Daily news mention counts per ticker (EODHD, collected by the user's schedule): `symbols` (a list or comma-separated, at most
+        100), optional `from_day`/`to_day` (YYYY-MM-DD, at most 400 days apart), optional `as_of` (ISO time with a zone: the versions
+        known then, for point-in-time use). Rows: symbol, day, count, vendor_norm, source, ingest_time, retro (backfilled, may carry
+        vendor hindsight), suspect_outage (every ticker had 0: a vendor failure, not news). Counts are mention volume, not relevance;
+        vendor_norm is a vendor model score, not a fact. Returns JSON text."""
+        joined = symbols if isinstance(symbols, str) else ",".join(symbols)
+        return go("get_counts", query={"symbols": joined, "from": from_day, "to": to_day, "as_of": as_of})
 
     @server.tool()
     def get_feeder_health() -> str:

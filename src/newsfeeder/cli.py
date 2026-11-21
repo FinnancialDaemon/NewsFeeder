@@ -12,6 +12,7 @@
     contact show|set EMAIL                           (sent to SEC in the User-Agent)
     crawl once                                       (every enabled source now; the daemon does this on a schedule)
     lookup SYMBOL [--limit N]|list|purge SYMBOL... [--dry-run|--yes]   (ONE explicit EODHD news retrieval of one ticker; no subscription)
+    counts backfill --days N [SYMBOL...]|collect|show SYMBOL... [--from D --to D --as-of ISO]|schedule set --at HH:MM --tz ZONE --weekdays mon-fri|show|clear   (daily EODHD news counts of the list `news_intensity`; no default schedule)
     news [SYMBOL] [--window W | --since ISO] [--until ISO] [--fetched-since ISO] [--fetched-until ISO] [--after-id N] [--source S] [--list NAME] [--market-wide] [--limit N]
     sink set --url URL --token-file PATH|off [--discard]|status|test   (event sink, default off)
     market show|set [--tz --open --close --lead-minutes --offhours-interval]|holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset   (market clock)
@@ -35,7 +36,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from newsfeeder import config, daemon, lookup as lookup_mod, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
+from newsfeeder import config, counts as counts_mod, daemon, lookup as lookup_mod, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError, check_interval
@@ -88,6 +89,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _crawl(store, clock, fetcher, out)
             if cmd == "lookup":
                 return _lookup(args, instance, store, fetcher, out)
+            if cmd == "counts":
+                return _counts(args, instance, store, clock, fetcher, out)
             if cmd == "news":
                 return _news(args, store, out)
             return _status(instance, store, clock, out)
@@ -453,6 +456,92 @@ def _lookup(args, instance, store, fetcher, out):
     return 0
 
 
+def _counts(args, instance, store, clock, fetcher, out):
+    """`counts backfill|collect|show|schedule`: daily vendor mention counts (counts.py). Reads and writes only `news_counts`."""
+    cmd = args.counts_cmd
+    if cmd == "schedule":
+        return _counts_schedule(args, store, out)
+    if cmd == "show":
+        return _counts_show(args, store, out)
+    if cmd == "backfill":
+        days = args.days
+        if isinstance(days, bool) or not 1 <= days <= counts_mod.MAX_BACKFILL_DAYS:
+            raise FeedError(f"--days must be a whole number from 1 to {counts_mod.MAX_BACKFILL_DAYS}")
+        if args.symbols:
+            symbols, skipped = list(counts_mod.eodhd_codes(args.symbols)), []          # explicit symbols: any refusal stops before a request
+        else:
+            symbols, skipped = counts_mod.list_symbols(store)
+            if not symbols:
+                raise counts_mod.empty_list_error()
+        retro = True
+    else:                                                                            # collect
+        days, retro = counts_mod.COLLECT_DAYS, False
+        symbols, skipped = counts_mod.list_symbols(store)
+        if not symbols:
+            raise counts_mod.empty_list_error()
+    if fetcher is None:
+        fetcher = news_sources.build_fetcher(settings.stored_domains(store),
+                                             resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
+    try:
+        fetcher.check_domain(counts_mod.BASE)
+    except FeedError:
+        raise FeedError(f"domain not allowed: {news_sources.EODHD_HOST}; allow it first with: {counts_mod.ALLOW_COMMAND}") from None
+    r = counts_mod.run_counts(store, fetcher, symbols, days=days, retro=retro, token=lookup_mod.read_token(instance), clock=clock)
+    out(f"{r.symbols} symbol(s), {r.window[0]} to {r.window[1]}: new {r.new}, unchanged {r.unchanged}, requests {r.requests}"
+        + (" (backfill: rows are marked retro)" if retro else ""))
+    if r.missing:
+        out(f"not in the vendor's answer (kept missing, not stored as 0): {', '.join(r.missing)}")
+    if skipped:
+        out(f"skipped list members the vendor endpoint cannot serve: {', '.join(skipped)}")
+    if r.outage_rows:
+        out(f"{r.outage_rows} row(s) flagged suspect_outage (every ticker had 0 that day)")
+    out(f"note: {counts_mod.NOTE}")
+    return 0
+
+
+def _counts_show(args, store, out):
+    symbols = [check_symbol(s).replace(".", "-") for s in args.symbols]     # stored canonical: BRK.B -> BRK-B
+    for what, value in (("--from", args.day_from), ("--to", args.day_to)):
+        if value is not None and not counts_mod._valid_day(value):
+            raise FeedError(f"{what} must be a date YYYY-MM-DD")
+    as_of = None
+    if args.as_of:
+        try:
+            as_of = datetime.fromisoformat(args.as_of.replace("Z", "+00:00"))
+        except ValueError:
+            raise FeedError("--as-of must be an ISO 8601 time with a zone, e.g. 2026-11-20T21:00:00Z") from None
+        if as_of.tzinfo is None:
+            raise FeedError("--as-of must carry a time zone (use Z or +00:00)")
+    rows = store.counts_asof(symbols, args.day_from, args.day_to, as_of)
+    if not rows:
+        out("no counts stored for that selection")
+    for r in rows:
+        norm = "-" if r["vendor_norm"] is None else f"{r['vendor_norm']:.4f}"
+        flags = (" retro" if r["retro"] else "") + (" suspect_outage" if r["suspect_outage"] else "")
+        out(f"{r['symbol']:8} {r['day']}  count {r['count']:>4}  vendor_norm {norm}  known {r['ingest_time'][:19]}Z{flags}")
+    out(f"note: {counts_mod.NOTE}")
+    return 0
+
+
+def _counts_schedule(args, store, out):
+    sub = args.schedule_cmd
+    if sub == "set":
+        sched = counts_mod.make_schedule(args.at, args.tz, args.weekdays)
+        counts_mod.set_schedule(store, sched, actor=ACTOR)
+    elif sub == "clear":
+        counts_mod.clear_schedule(store, actor=ACTOR)
+        out("schedule cleared; the daily counts job no longer runs")
+        return 0
+    sched = counts_mod.get_schedule(store)
+    if sched is None:
+        out("no schedule set: nothing runs until you set one (the daemon does not collect counts without it)")
+        out(f"  example, not a recommendation: newsfeeder counts schedule set {counts_mod.EXAMPLE_SCHEDULE}")
+        return 0
+    out(f"counts schedule: at {sched['at']} {sched['tz']} on {','.join(sched['weekdays'])}; last run day "
+        f"{store.get_setting(counts_mod.LAST_RUN_KEY) or '-'}")
+    return 0
+
+
 def _lookup_purge(args, store, out):
     if args.yes and args.dry_run:
         out("error: --dry-run and --yes contradict each other")
@@ -754,6 +843,25 @@ def build_parser():
     lk.add_argument("--limit", type=int, help=f"items to fetch, 1-{lookup_mod.MAX_LIMIT} (default {lookup_mod.DEFAULT_LIMIT})")
     lk.add_argument("--dry-run", action="store_true", help="with `purge`: only count (the default)")
     lk.add_argument("--yes", action="store_true", help="with `purge`: really delete")
+    cn = fs.add_parser("counts", help="daily EODHD news mention counts of the list `news_intensity` (vendor counts, not relevance)")
+    cns = cn.add_subparsers(dest="counts_cmd", required=True)
+    cb = cns.add_parser("backfill", help="fetch the last N days (rows are marked retro; idempotent); default symbols: the list")
+    cb.add_argument("--days", type=int, required=True, help=f"1-{counts_mod.MAX_BACKFILL_DAYS}")
+    cb.add_argument("symbols", nargs="*", metavar="SYMBOL")
+    cns.add_parser("collect", help=f"one run now over the list, last {counts_mod.COLLECT_DAYS} days (what the schedule calls)")
+    csh = cns.add_parser("show", help="stored counts, latest version per day, with flags")
+    csh.add_argument("symbols", nargs="+", metavar="SYMBOL")
+    csh.add_argument("--from", dest="day_from", help="first day YYYY-MM-DD")
+    csh.add_argument("--to", dest="day_to", help="last day YYYY-MM-DD")
+    csh.add_argument("--as-of", help="ISO time with zone: the versions known then")
+    csc = cns.add_parser("schedule", help="when the daemon collects (no default: nothing runs until set)")
+    css = csc.add_subparsers(dest="schedule_cmd", required=True)
+    cse = css.add_parser("set", help=f"for example (example, not a recommendation): {counts_mod.EXAMPLE_SCHEDULE}")
+    cse.add_argument("--at", required=True, help="HH:MM")
+    cse.add_argument("--tz", required=True, help="IANA zone")
+    cse.add_argument("--weekdays", required=True, help="mon-fri or mon,wed,fri")
+    css.add_parser("show")
+    css.add_parser("clear")
     n = fs.add_parser("news", help="latest stored news, newest first")
     n.add_argument("symbol", nargs="?")
     n.add_argument("--window", help=f"one of {', '.join(WINDOWS)}")

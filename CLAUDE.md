@@ -13,7 +13,7 @@ Read first: `README.md`, `docs/feeds.md` (design, decisions, status), `docs/feed
 ## Layout
 - `src/newsfeeder/`: `api.py` (REST), `auth.py` (`nf_...` tokens, `newsfeeder-auth.db`), `crawler.py`, `sources.py`
   (adapters + fetcher + domain allow-list), `fetch.py`, `tagging.py` (rule-based tickers), `store.py` (`news.db`),
-  `settings.py`, `lists.py` (named ticker lists, plain, CLI-managed), `lookup.py` (the one-time EODHD ticker lookup and its purge, CLI-only; see `docs/feeds.md`), `sink.py` (the generic event sink and outbox drain), `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
+  `settings.py`, `lists.py` (named ticker lists, plain, CLI-managed), `lookup.py` (the one-time EODHD ticker lookup and its purge, CLI-only; see `docs/feeds.md`), `counts.py` (daily EODHD news mention counts of the list `news_intensity`: table `news_counts`, schedule in settings with no default, daemon job; read-only `GET /v1/counts`, MCP `get_counts`; `docs/feeds.md`), `sink.py` (the generic event sink and outbox drain), `cli.py`, `daemon.py`, `mcp_server.py` (agent tools), `config.py`, `clock.py`, `errors.py`.
   Optional Postgres backend: `dbconfig.py` (which backend, DSN secrecy, `open_store`), `pgdb.py` + `pgstore.py` (imported only when active), `migrate.py`, `dbcmd.py` (`newsfeeder db ...`).
 - `install.sh` (venv from the lock files, idempotent, no sudo, `--dry-run`) and `setup.sh` (wizard over the CLI; `--non-interactive` for
   scripts; docs in `docs/install.md`) live at the repo root; tests in `tests/test_install_setup.py`.

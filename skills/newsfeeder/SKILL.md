@@ -36,6 +36,10 @@ anything, and it holds no scores, prices or opinions: you read items and form yo
 5. Empty results mean "nothing stored", not "nothing happened". Check `list_sources` (is the source enabled, ok, recent
    `last_ok`?) before saying the news is quiet. A symbol with no stored news may simply not be on the watchlist.
 
+## Daily news counts
+
+`get_counts(symbols, from_day, to_day, as_of)` returns, per ticker and day, how many articles mention it (EODHD, collected on the user's schedule). It is mention volume, not relevance (one boilerplate article tagged to dozens of tickers counts for each). `vendor_norm` is the vendor's model score, not a fact. `retro: true` rows were backfilled and may carry vendor hindsight: do not treat them as point-in-time. `suspect_outage: true` means every ticker had 0 that day (a vendor failure, not quiet news): ignore those days. Use `as_of` for point-in-time reads; a missing day is missing, never 0. You cannot start a collection.
+
 ## One-time lookups
 
 Items with source `eodhd_news` come from `newsfeeder lookup SYMBOL`, which only the user can run (you cannot start one). They

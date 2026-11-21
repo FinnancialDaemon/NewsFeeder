@@ -50,6 +50,10 @@ ITEM_FIELDS = ("id", "source", "url", "title", "body", "published_at", "publishe
                "time_estimated", "tickers", "provider_meta")
 TICKER_FIELDS = ("ticker", "method", "confidence")
 LOOKUP_FIELDS = ("id", "symbol", "looked_up_at", "provider", "items_fetched", "items_new", "requests")
+COUNT_FIELDS = ("symbol", "day", "count", "vendor_norm", "source", "ingest_time", "retro", "suspect_outage")
+COUNTS_MAX_SYMBOLS, COUNTS_MAX_DAYS = 100, 400
+COUNTS_NOTE = "vendor mention counts, not relevance; vendor_norm is a vendor model score, not a fact"
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 SOURCE_FIELDS = ("source", "items", "last_ok", "last_at", "ok", "detail")
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.:\-]{0,39}$")
@@ -147,6 +151,7 @@ ROUTES = (        # all GET: the API has no write route
     _route("GET", f"{P}/sources", "sources", SCOPE),
     _route("GET", f"{P}/lists", "lists", SCOPE),
     _route("GET", f"{P}/lists/{{name}}", "list_one", SCOPE),
+    _route("GET", f"{P}/counts", "counts", SCOPE),       # daily vendor mention counts (versions known at as_of); collected by the daemon/CLI
     _route("GET", f"{P}/lookup", "lookups", SCOPE),      # the log of one-time lookups; running one is a CLI action, never a route
 )
 
@@ -420,6 +425,38 @@ class NewsApp:
         symbol = _symbol(query["symbol"]) if "symbol" in query else None
         rows = self.ctx.store.lookups(symbol=symbol, limit=_limit(query))
         return {"lookups": [{k: r[k] for k in LOOKUP_FIELDS} for r in rows]}
+
+    def _h_counts(self, params, query):
+        """Daily vendor mention counts: the latest version of each (symbol, day) known at `as_of` (ingest_time <= as_of)."""
+        _unknown(query, {"symbols", "from", "to", "as_of"})
+        raw = query.get("symbols", "")
+        parts = [p for p in (x.strip() for x in raw.split(",")) if p]
+        if not parts or len(parts) != len([x for x in raw.split(",")]):
+            _fail(422, "invalid_field", "symbols is required: a comma-separated list of tickers", "feeds request validation")
+        symbols = list(dict.fromkeys(_symbol(p).replace(".", "-") for p in parts))     # stored canonical: BRK.B -> BRK-B
+        if len(symbols) > COUNTS_MAX_SYMBOLS:
+            _fail(422, "invalid_field", f"at most {COUNTS_MAX_SYMBOLS} symbols per request", "feeds request validation")
+        days = {}
+        for name in ("from", "to"):
+            if name in query:
+                value = query[name]
+                try:
+                    if not DAY_RE.match(value):
+                        raise ValueError
+                    days[name] = datetime.strptime(value, "%Y-%m-%d").date()
+                except ValueError:
+                    _fail(422, "invalid_field", f"{name} must be a date YYYY-MM-DD", "feeds request validation")
+        if "from" in days and "to" in days:
+            if days["from"] > days["to"]:
+                _fail(422, "invalid_field", "from is after to", "feeds request validation")
+            if (days["to"] - days["from"]).days > COUNTS_MAX_DAYS:
+                _fail(422, "invalid_field", f"the range is at most {COUNTS_MAX_DAYS} days", "feeds request validation")
+        as_of = _parse_time(query["as_of"], "as_of") if "as_of" in query else None
+        rows = self.ctx.store.counts_asof(symbols, query.get("from"), query.get("to"), as_of)
+        out = [{"symbol": r["symbol"], "day": r["day"], "count": r["count"], "vendor_norm": r["vendor_norm"], "vendor": "eodhd",
+                "source": r["source"], "ingest_time": r["ingest_time"], "retro": bool(r["retro"]),
+                "suspect_outage": bool(r["suspect_outage"])} for r in rows]
+        return {"counts": out, "as_of": (as_of or self.ctx.clock.now()).isoformat(), "note": COUNTS_NOTE}
 
     def _h_sources(self, params, query):
         _unknown(query, set())
