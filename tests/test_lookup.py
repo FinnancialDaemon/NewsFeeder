@@ -350,6 +350,31 @@ def test_cli_lookup_list(inst):
     assert code == 0 and "AAPL" in text and "eodhd" in text and "4" in text
 
 
+def test_cli_lookup_json_and_incremental_deduplication(inst):
+    ready(inst)
+    v1 = Vendor()
+    code, out1 = cli(inst, "lookup", "aapl", "--json", fetcher=v1.fetcher())
+    assert code == 0 and TOKEN not in out1
+    d1 = json.loads(out1)
+    assert d1["symbol"] == "AAPL" and d1["fetched"] == 4 and d1["new"] == 4 and d1["duplicate"] == 0
+    assert d1["rejected"] == 0 and d1["requests"] == 1
+    assert d1["newest"].startswith("2026-11-18") and d1["oldest"].startswith("2026-11-10") and d1["note"]
+
+    v2 = Vendor(payload() + [row(5, ["AAPL.US"], "New Apple story", date="2026-11-20T10:00:00+00:00")])
+    code2, out2 = cli(inst, "lookup", "AAPL", "--json", fetcher=v2.fetcher())
+    assert code2 == 0 and TOKEN not in out2
+    d2 = json.loads(out2)
+    assert d2["symbol"] == "AAPL" and d2["fetched"] == 5 and d2["new"] == 1 and d2["duplicate"] == 4
+
+    s = NewsStore(inst.news_db, FakeClock(T0), readonly=True)
+    try:
+        assert s.source_counts() == {"eodhd_news": 5}
+        assert len(s.query(limit=50)["items"]) == 5
+        assert [r["items_new"] for r in s.lookups("AAPL")] == [1, 4]
+    finally:
+        s.close()
+
+
 # ---- purge -----------------------------------------------------------------------------------------------------
 def seed_purge(store):
     do(store)                                                                       # 4 eodhd items tagged AAPL
@@ -421,6 +446,16 @@ def test_cli_purge_dry_run_then_yes(inst):
 
 def test_cli_purge_validates_symbols(inst):
     assert cli(inst, "lookup", "purge", "ES=F")[0] != 0
+
+
+@pytest.mark.parametrize("args", [["AAPL", "--dry-run"], ["list", "--dry-run"]])
+def test_cli_lookup_non_purge_rejects_dry_run_without_db_or_network(inst, args, monkeypatch):
+    from newsfeeder import dbconfig
+    monkeypatch.setattr(dbconfig, "open_store", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("open_store called")))
+    vendor = Vendor()
+    code, text = cli(inst, "lookup", *args, fetcher=vendor.fetcher())
+    assert code == 2 and "newsfeeder lookup purge" in text and vendor.requests == []
+
 
 
 # ---- storage: old databases, migrate, Postgres ----------------------------------------------------------------------

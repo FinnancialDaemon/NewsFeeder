@@ -65,6 +65,9 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _mcp(args, instance)
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
+        if cmd == "lookup" and args.symbol != "purge" and args.dry_run:
+            out("error: newsfeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'newsfeeder lookup purge'")
+            return 2
         if cmd == "sources" and args.sources_cmd == "examples":      # a shipped list: needs no database
             return _sources(args, None, out)
         store = dbconfig.open_store(instance, clock, writer=cmd == "crawl")
@@ -425,6 +428,9 @@ def _crawl(store, clock, fetcher, out):
 
 def _lookup(args, instance, store, fetcher, out):
     """`lookup SYMBOL`: one retrieval, stored. `lookup list`, `lookup purge SYMBOL...` (dry run unless --yes)."""
+    if args.symbol != "purge" and getattr(args, "dry_run", False):
+        out("error: newsfeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'newsfeeder lookup purge'")
+        return 2
     if args.symbol == "list":
         rows = store.lookups()
         if not rows:
@@ -449,6 +455,12 @@ def _lookup(args, instance, store, fetcher, out):
     except FeedError:
         raise FeedError(f"domain not allowed: {news_sources.EODHD_HOST}; allow it first with: {lookup_mod.ALLOW_COMMAND}") from None
     r = lookup_mod.run_lookup(store, fetcher, symbol, limit=limit, token=lookup_mod.read_token(instance))
+    if getattr(args, "as_json", False):
+        import json
+        out(json.dumps({"symbol": r.symbol, "fetched": r.fetched, "new": r.new, "duplicate": r.duplicate,
+                        "rejected": r.rejected, "newest": r.newest, "oldest": r.oldest,
+                        "requests": r.requests, "note": r.note}, sort_keys=True))
+        return 0
     out(f"{r.symbol}: fetched {r.fetched}, new {r.new}, duplicate {r.duplicate}"
         + (f", refused {r.rejected} malformed" if r.rejected else ""))
     out(f"newest {r.newest or '-'}  oldest {r.oldest or '-'}  requests {r.requests} (about 5 EODHD API calls each)")
@@ -843,6 +855,7 @@ def build_parser():
     lk.add_argument("--limit", type=int, help=f"items to fetch, 1-{lookup_mod.MAX_LIMIT} (default {lookup_mod.DEFAULT_LIMIT})")
     lk.add_argument("--dry-run", action="store_true", help="with `purge`: only count (the default)")
     lk.add_argument("--yes", action="store_true", help="with `purge`: really delete")
+    lk.add_argument("--json", action="store_true", dest="as_json", help="print the lookup result as one JSON object")
     cn = fs.add_parser("counts", help="daily EODHD news mention counts of the list `news_intensity` (vendor counts, not relevance)")
     cns = cn.add_subparsers(dest="counts_cmd", required=True)
     cb = cns.add_parser("backfill", help="fetch the last N days (rows are marked retro; idempotent); default symbols: the list")
