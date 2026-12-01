@@ -65,7 +65,7 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
             return _mcp(args, instance)
         if cmd == "db":
             return dbcmd.run(args, instance, clock, out)
-        if cmd == "lookup" and args.symbol != "purge" and args.dry_run:
+        if cmd == "lookup" and args.symbol not in ("list", "purge") and args.dry_run:
             out("error: newsfeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'newsfeeder lookup purge'")
             return 2
         if cmd == "sources" and args.sources_cmd == "examples":      # a shipped list: needs no database
@@ -428,7 +428,7 @@ def _crawl(store, clock, fetcher, out):
 
 def _lookup(args, instance, store, fetcher, out):
     """`lookup SYMBOL`: one retrieval, stored. `lookup list`, `lookup purge SYMBOL...` (dry run unless --yes)."""
-    if args.symbol != "purge" and getattr(args, "dry_run", False):
+    if args.symbol not in ("list", "purge") and getattr(args, "dry_run", False):
         out("error: newsfeeder lookup SYMBOL fetches and writes; --dry-run only applies to 'newsfeeder lookup purge'")
         return 2
     if args.symbol == "list":

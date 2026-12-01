@@ -448,7 +448,16 @@ def test_cli_purge_validates_symbols(inst):
     assert cli(inst, "lookup", "purge", "ES=F")[0] != 0
 
 
-@pytest.mark.parametrize("args", [["AAPL", "--dry-run"], ["list", "--dry-run"]])
+def test_cli_lookup_list_accepts_dry_run_and_only_reads(inst):
+    ready(inst)
+    cli(inst, "lookup", "AAPL", fetcher=Vendor().fetcher())
+    vendor = Vendor()
+    code, text = cli(inst, "lookup", "list", "--dry-run", fetcher=vendor.fetcher())
+    assert code == 0 and "AAPL" in text and vendor.requests == []
+    assert text == cli(inst, "lookup", "list")[1]
+
+
+@pytest.mark.parametrize("args", [["AAPL", "--dry-run"]])
 def test_cli_lookup_non_purge_rejects_dry_run_without_db_or_network(inst, args, monkeypatch):
     from newsfeeder import dbconfig
     monkeypatch.setattr(dbconfig, "open_store", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("open_store called")))
