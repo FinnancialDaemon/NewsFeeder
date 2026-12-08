@@ -750,36 +750,73 @@ def _mcp(args, instance):
 USER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}\Z")
 
 
-def _rotate_to_file(auth, name, grace, file):
-    """Rotate and write the new secret only to `file`: new, mode 600, no symlink; the write happens inside the rotation's
-    transaction, so a failed write commits nothing. Returns the path (never the token)."""
-    if not file:
+def _check_token_path(path):
+    """Refuse `..` and a symlink in any existing ancestor (the path is judged without following links)."""
+    if ".." in path.parts:
+        raise ValueError(f"{path} contains '..'; give the real path")
+    path = Path(os.path.abspath(path))
+    for anc in [path.parent, *path.parent.parents]:
+        if os.path.islink(anc):
+            raise ValueError(f"{anc} is a symlink; give the real directory")
+    return path
+
+
+def _make_parents(parent):
+    """Create the missing ancestors one by one, each 0700 whatever the umask (existing ones are left as they are)."""
+    for d in reversed([a for a in [parent, *parent.parents] if not a.exists()]):
+        d.mkdir(mode=0o700)
+        os.chmod(d, 0o700)
+
+
+def _rotate_to_file(auth, name, grace, file, out):
+    """Rotate and write the new secret only to `file`: new, mode 600, no link, fsynced, inside the rotation's transaction.
+    The file is unlinked only if this call created it and the rotation is known not to have committed. Returns the path."""
+    if not file or not file.strip():
         raise ValueError("--file needs a path")
-    path = Path(file).expanduser()
+    path = _check_token_path(Path(file).expanduser())
     if os.path.lexists(path):
         raise ValueError(f"{path} already exists (or is a link); remove it first")
-    created = []
+    old_hash = auth._get(name)["secret_hash"]
+    state = {"created": False, "delivered": False}
 
     def deliver(token):
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            _make_parents(path.parent)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            created.append(True)
+            state["created"] = True
             with os.fdopen(fd, "w") as f:
                 f.write(token + "\n")
+                f.flush()
+                os.fsync(f.fileno())
         except OSError as e:
             raise ValueError(f"cannot write {path}: {e.strerror}; no rotation was made") from None
+        state["delivered"] = True
 
     try:
         auth.rotate(name, grace, deliver=deliver)
     except BaseException:
-        if created:
-            path.unlink(missing_ok=True)
+        if state["created"]:
+            if not state["delivered"] or _hash_is(auth, name, old_hash):
+                path.unlink(missing_ok=True)
+            else:
+                out(f"commit outcome unknown: the new secret file was kept at {path}")
         raise
     return str(path)
 
 
+def _hash_is(auth, name, old_hash):
+    """True when the old secret is still the live one (the rotation did not commit); unknown counts as not committed only if proven."""
+    try:
+        return auth._get(name)["secret_hash"] == old_hash
+    except BaseException:
+        return False
+
+
 def _tokens(args, instance, clock, out):
+    if args.tokens_cmd == "audit" and (args.json != (args.user is not None) or
+                                       (args.user is not None and (args.failed or args.limit is not None))):
+        out("usage error: tokens audit: --user NAME and --json go together, and not with --failed or --limit")
+        return 2
     store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
     auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
     try:
@@ -811,17 +848,17 @@ def _tokens(args, instance, clock, out):
                 _, token = auth.rotate(args.name, grace)
                 out(token)
             else:
-                out(_rotate_to_file(auth, args.name, grace, args.file))
-        elif args.user is not None or args.json:
-            if args.user is None or not USER_RE.match(args.user):
-                raise ValueError("--json needs --user NAME (lowercase letter first, then letters, digits, '-' or '_', max 24)")
+                out(_rotate_to_file(auth, args.name, grace, args.file, out))
+        elif args.json:
+            if not USER_RE.match(args.user):
+                raise ValueError("bad user name: lowercase letter first, then letters, digits, '-' or '_', max 24")
             now = clock.now()
             rows = [{"name": t.name, "status": t.status(now), "expires": t.expires_at.isoformat(), "calls": t.call_count,
                      "last_used": t.last_used_at.isoformat() if t.last_used_at else None}
                     for t in auth.list() if t.name.startswith(args.user + ".")]
-            out(json.dumps(rows) if args.json else "\n".join(f"{r['name']} {r['status']} calls={r['calls']}" for r in rows))
+            out(json.dumps(rows))
         else:
-            for r in auth.audit(failed_only=args.failed, limit=args.limit):
+            for r in auth.audit(failed_only=args.failed, limit=50 if args.limit is None else args.limit):
                 out(f"{r.at:%Y-%m-%d %H:%M:%S} {r.event:8} {'ok ' if r.ok else 'DENY'} {r.name or '-':16} {r.detail}")
         return 0
     finally:
@@ -997,9 +1034,9 @@ def build_parser():
     tr.add_argument("--file", help="write the new secret to this new file (mode 600) instead of printing it")
     ta = ts.add_parser("audit", help="the token audit log")
     ta.add_argument("--failed", action="store_true")
-    ta.add_argument("--limit", type=int, default=50)
-    ta.add_argument("--user", help="list the tokens named NAME.<service> instead of the log (never a secret)")
-    ta.add_argument("--json", action="store_true", help="with --user: a JSON list")
+    ta.add_argument("--limit", type=int, default=None, help="default 50")
+    ta.add_argument("--user", help="with --json: the tokens named NAME.<service> instead of the log (never a secret)")
+    ta.add_argument("--json", action="store_true", help="with --user: a JSON list (no --failed/--limit)")
     return p
 
 

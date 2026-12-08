@@ -269,4 +269,89 @@ def test_tokens_audit_user_json_lists_that_users_tokens_without_secrets(inst):
     assert secret not in out and secret.split("_")[2] not in out and "hash" not in out
     assert json.loads(cli(inst, "tokens", "audit", "--user", "carol", "--json")[1]) == []
     assert cli(inst, "tokens", "audit", "--user", "Bad Name", "--json")[0] == 1
-    assert cli(inst, "tokens", "audit", "--json")[0] == 1                              # --json needs --user
+    assert cli(inst, "tokens", "audit", "--json")[0] == 2                              # --json needs --user
+    assert cli(inst, "tokens", "audit", "--user", "alice")[0] == 2                     # --user needs --json
+    assert cli(inst, "tokens", "audit", "--user", "alice", "--json", "--failed")[0] == 2
+    assert cli(inst, "tokens", "audit", "--user", "alice", "--json", "--limit", "5")[0] == 2
+
+
+def test_rotate_file_path_hardening(inst, tmp_path):
+    import os
+    base = tmp_path.resolve()
+    cli(inst, "tokens", "create", "mcp")
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/a/../x.token")[0] == 1
+    real = base / "real"
+    real.mkdir()
+    (base / "lnk").symlink_to(real)
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/lnk/x.token")[0] == 1      # symlinked ancestor
+    (real / "sub").mkdir()
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/lnk/sub/x.token")[0] == 1  # deeper than the parent
+    assert not (real / "x.token").exists() and not (real / "sub" / "x.token").exists()
+    old = os.umask(0o022)
+    try:
+        code, _ = cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/n1/n2/x.token")
+    finally:
+        os.umask(old)
+    assert code == 0
+    assert (base / "n1").stat().st_mode & 0o777 == 0o700 and (base / "n1" / "n2").stat().st_mode & 0o777 == 0o700
+
+
+def test_rotate_file_cleanup_rules(inst, tmp_path, monkeypatch):
+    import os
+    from newsfeeder import auth as auth_mod
+    base = tmp_path.resolve()
+    cli(inst, "tokens", "create", "mcp")
+    # fsync happens before the commit
+    calls = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (calls.append(fd), real_fsync(fd))[1])
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", str(base / "a.token"))[0] == 0 and calls
+    # a file made by another process is never touched: O_EXCL loses the race, the file stays
+    path = base / "race.token"
+    real_open = os.open
+    def racing(p, flags, mode=0o777, **kw):
+        if str(p) == str(path):
+            path.write_text("theirs")
+        return real_open(p, flags, mode, **kw)
+    monkeypatch.setattr(os, "open", racing)
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", str(path))[0] == 1
+    assert path.read_text() == "theirs"
+    monkeypatch.setattr(os, "open", real_open)
+    # commit failure, old secret still live: the file this call created is removed
+    class Boom(Exception):
+        pass
+    def commit_fails(self, *a, **k):
+        raise Boom("commit")
+    path2 = base / "c1.token"
+    orig = auth_mod.AuthStore.rotate
+    def rotate_then_fail_before_db(self, sel, grace=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise Boom("commit")          # raised after a successful write, as a failing commit would
+        return orig(self, sel, grace, deliver=d)
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", rotate_then_fail_before_db)
+    try:
+        cli(inst, "tokens", "rotate", "mcp", "--file", str(path2))
+    except Boom:
+        pass
+    assert not path2.exists()
+
+
+def test_rotate_file_kept_when_commit_outcome_is_unknown(inst, tmp_path, monkeypatch):
+    from newsfeeder import auth as auth_mod
+    base = tmp_path.resolve()
+    cli(inst, "tokens", "create", "mcp")
+    orig = auth_mod.AuthStore.rotate
+
+    def commits_then_raises(self, sel, grace=None, deliver=None):
+        orig(self, sel, grace, deliver=deliver)          # committed: the old secret is no longer the live one
+        raise RuntimeError("late failure")
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", commits_then_raises)
+    path = base / "k.token"
+    lines = []
+    args = news_cli.build_parser().parse_args(["tokens", "rotate", "mcp", "--file", str(path)])
+    try:
+        news_cli.run(args, inst, out=lines.append)
+    except RuntimeError:
+        pass
+    assert path.exists() and any("commit outcome unknown" in l and str(path) in l for l in lines)
