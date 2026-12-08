@@ -355,3 +355,26 @@ def test_rotate_file_kept_when_commit_outcome_is_unknown(inst, tmp_path, monkeyp
     except RuntimeError:
         pass
     assert path.exists() and any("commit outcome unknown" in l and str(path) in l for l in lines)
+
+
+def test_create_file_path_hardening(inst, tmp_path):
+    import os
+    base = tmp_path.resolve()
+    assert cli(inst, "tokens", "create", "t1", "--file", f"{base}/a/../x.token")[0] == 1
+    real = base / "real"
+    real.mkdir()
+    (base / "lnk").symlink_to(real)
+    (real / "sub").mkdir()
+    assert cli(inst, "tokens", "create", "t1", "--file", f"{base}/lnk/x.token")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--file", f"{base}/lnk/sub/x.token")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--file", "")[0] == 1
+    assert not (real / "x.token").exists() and not (real / "sub" / "x.token").exists()
+    assert "t1" not in cli(inst, "tokens", "list")[1]                       # refused before any token was made
+    old = os.umask(0o022)
+    try:
+        code, _ = cli(inst, "tokens", "create", "t1", "--file", f"{base}/n1/n2/x.token")
+    finally:
+        os.umask(old)
+    assert code == 0
+    assert (base / "n1").stat().st_mode & 0o777 == 0o700 and (base / "n1" / "n2").stat().st_mode & 0o777 == 0o700
+    assert (base / "n1" / "n2" / "x.token").stat().st_mode & 0o777 == 0o600

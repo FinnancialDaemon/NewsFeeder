@@ -822,16 +822,27 @@ def _tokens(args, instance, clock, out):
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
-            if args.file:
-                path = Path(args.file).expanduser()
-                if path.exists():
+            if args.file is not None:
+                if not args.file.strip():
+                    raise ValueError("--file needs a path")
+                path = _check_token_path(Path(args.file).expanduser())
+                if os.path.lexists(path):
                     raise ValueError(f"{path} already exists; remove it first or rotate the token")
-                path.parent.mkdir(parents=True, exist_ok=True)
             _, token = auth.create(args.name, args.scopes, args.ttl)
-            if args.file:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(token + "\n")
+            if args.file is not None:
+                created = False
+                try:
+                    _make_parents(path.parent)
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    created = True
+                    with os.fdopen(fd, "w") as f:
+                        f.write(token + "\n")
+                        f.flush()
+                        os.fsync(f.fileno())
+                except BaseException:
+                    if created:
+                        path.unlink(missing_ok=True)
+                    raise
                 out(f"token {args.name} written to {path} (mode 600); it is not shown")
             else:
                 out(token)
