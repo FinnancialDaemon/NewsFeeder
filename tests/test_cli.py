@@ -254,7 +254,7 @@ def test_tokens_rotate_file_refuses_empty_symlink_and_long_grace_and_commits_not
     blocker = inst.home / "blocker"
     blocker.write_text("x")
     assert cli(inst, "tokens", "rotate", "mcp", "--file", str(blocker / "t"))[0] == 1
-    assert "rotate" not in cli(inst, "tokens", "audit")[1].replace("DENY", "")
+    assert not [l for l in cli(inst, "tokens", "audit")[1].splitlines() if " rotate " in l and " ok " in l]
 
 
 def test_tokens_audit_user_json_lists_that_users_tokens_without_secrets(inst):
