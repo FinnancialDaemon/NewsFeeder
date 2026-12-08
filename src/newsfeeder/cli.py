@@ -18,7 +18,7 @@
     market show|set [--tz --open --close --lead-minutes --offhours-interval]|holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset   (market clock)
     status
     db status|use sqlite|postgres|test|prepare|migrate   (storage backend: SQLite default, optional PostgreSQL)
-    tokens create NAME [--ttl 30d]|list|revoke NAME|rotate NAME [--grace 1h]|audit [--failed]
+    tokens create NAME [--ttl 30d]|list|revoke NAME|rotate NAME [--grace 1h] [--file PATH]|audit [--failed] [--user NAME --json]
 
 Mechanism vs politics: which sources run, how often, which domains may be fetched, which symbols are watched and the
 company names used for matching are the user's choices, stored in `news.db` (settings). Nothing is enabled by default;
@@ -27,7 +27,9 @@ active only when the user enables it, with an interval the user gives (there is 
 goes through `out`.
 """
 import argparse
+import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -745,6 +747,38 @@ def _mcp(args, instance):
 
 
 # ---- tokens ---------------------------------------------------------------------------------------------------
+USER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}\Z")
+
+
+def _rotate_to_file(auth, name, grace, file):
+    """Rotate and write the new secret only to `file`: new, mode 600, no symlink; the write happens inside the rotation's
+    transaction, so a failed write commits nothing. Returns the path (never the token)."""
+    if not file:
+        raise ValueError("--file needs a path")
+    path = Path(file).expanduser()
+    if os.path.lexists(path):
+        raise ValueError(f"{path} already exists (or is a link); remove it first")
+    created = []
+
+    def deliver(token):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            created.append(True)
+            with os.fdopen(fd, "w") as f:
+                f.write(token + "\n")
+        except OSError as e:
+            raise ValueError(f"cannot write {path}: {e.strerror}; no rotation was made") from None
+
+    try:
+        auth.rotate(name, grace, deliver=deliver)
+    except BaseException:
+        if created:
+            path.unlink(missing_ok=True)
+        raise
+    return str(path)
+
+
 def _tokens(args, instance, clock, out):
     store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
     auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
@@ -772,8 +806,20 @@ def _tokens(args, instance, clock, out):
         elif cmd == "revoke":
             out(f"revoked {auth.revoke(args.name)}")
         elif cmd == "rotate":
-            _, token = auth.rotate(args.name, parse_ttl(args.grace) if args.grace else timedelta(0))
-            out(token)
+            grace = parse_ttl(args.grace) if args.grace else timedelta(0)
+            if args.file is None:
+                _, token = auth.rotate(args.name, grace)
+                out(token)
+            else:
+                out(_rotate_to_file(auth, args.name, grace, args.file))
+        elif args.user is not None or args.json:
+            if args.user is None or not USER_RE.match(args.user):
+                raise ValueError("--json needs --user NAME (lowercase letter first, then letters, digits, '-' or '_', max 24)")
+            now = clock.now()
+            rows = [{"name": t.name, "status": t.status(now), "expires": t.expires_at.isoformat(), "calls": t.call_count,
+                     "last_used": t.last_used_at.isoformat() if t.last_used_at else None}
+                    for t in auth.list() if t.name.startswith(args.user + ".")]
+            out(json.dumps(rows) if args.json else "\n".join(f"{r['name']} {r['status']} calls={r['calls']}" for r in rows))
         else:
             for r in auth.audit(failed_only=args.failed, limit=args.limit):
                 out(f"{r.at:%Y-%m-%d %H:%M:%S} {r.event:8} {'ok ' if r.ok else 'DENY'} {r.name or '-':16} {r.detail}")
@@ -948,9 +994,12 @@ def build_parser():
     tr = ts.add_parser("rotate", help="new secret for an existing token")
     tr.add_argument("name")
     tr.add_argument("--grace", help="keep the old secret valid for this long, for example 1h (maximum 1d)")
+    tr.add_argument("--file", help="write the new secret to this new file (mode 600) instead of printing it")
     ta = ts.add_parser("audit", help="the token audit log")
     ta.add_argument("--failed", action="store_true")
     ta.add_argument("--limit", type=int, default=50)
+    ta.add_argument("--user", help="list the tokens named NAME.<service> instead of the log (never a secret)")
+    ta.add_argument("--json", action="store_true", help="with --user: a JSON list")
     return p
 
 

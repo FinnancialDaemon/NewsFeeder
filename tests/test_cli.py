@@ -226,3 +226,47 @@ def test_sources_examples_is_tab_separated_needs_no_database_and_matches_the_shi
 def test_sources_enable_refuses_unbounded_interval(inst, bad):
     code, text = cli(inst, "sources", "enable", "sec_edgar", "--interval", bad)
     assert code == 2 and "interval" in text
+
+
+def test_tokens_rotate_file_writes_new_secret_only_to_the_file(inst):
+    cli(inst, "tokens", "create", "mcp")
+    path = inst.home / "secrets" / "rot.token"
+    code, out = cli(inst, "tokens", "rotate", "mcp", "--grace", "1h", "--file", str(path))
+    assert code == 0 and out.strip() == str(path) and "nf_" not in out
+    assert path.read_text().strip().startswith("nf_") and (path.stat().st_mode & 0o777) == 0o600
+    before = path.read_text()
+    code, out = cli(inst, "tokens", "rotate", "mcp", "--file", str(path))          # never overwrites
+    assert code == 1 and "already exists" in out and path.read_text() == before
+
+
+def test_tokens_rotate_file_refuses_empty_symlink_and_long_grace_and_commits_nothing(inst):
+    cli(inst, "tokens", "create", "mcp")
+    target = inst.home / "target"
+    link = inst.home / "link"
+    link.symlink_to(target)
+    for bad in ("", str(link)):
+        assert cli(inst, "tokens", "rotate", "mcp", "--file", bad)[0] == 1
+    assert not target.exists()
+    path = inst.home / "g.token"
+    assert cli(inst, "tokens", "rotate", "mcp", "--grace", "2d", "--file", str(path))[0] == 1
+    assert not path.exists()
+    # a failed write (parent is a file) commits no rotation: the audit log has no rotate row
+    blocker = inst.home / "blocker"
+    blocker.write_text("x")
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", str(blocker / "t"))[0] == 1
+    assert "rotate" not in cli(inst, "tokens", "audit")[1].replace("DENY", "")
+
+
+def test_tokens_audit_user_json_lists_that_users_tokens_without_secrets(inst):
+    import json
+    code, text = cli(inst, "tokens", "create", "alice.newsfeeder")
+    secret = text.splitlines()[0]
+    cli(inst, "tokens", "create", "bob.newsfeeder")
+    code, out = cli(inst, "tokens", "audit", "--user", "alice", "--json")
+    rows = json.loads(out)
+    assert code == 0 and [r["name"] for r in rows] == ["alice.newsfeeder"]
+    assert {"name", "status", "expires", "calls", "last_used"} <= set(rows[0])
+    assert secret not in out and secret.split("_")[2] not in out and "hash" not in out
+    assert json.loads(cli(inst, "tokens", "audit", "--user", "carol", "--json")[1]) == []
+    assert cli(inst, "tokens", "audit", "--user", "Bad Name", "--json")[0] == 1
+    assert cli(inst, "tokens", "audit", "--json")[0] == 1                              # --json needs --user

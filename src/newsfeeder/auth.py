@@ -271,9 +271,10 @@ class AuthStore:
         infos = [self._info(r) for r in self._db.execute("SELECT * FROM tokens ORDER BY created_at, name")]
         return [i for i in infos if not active_only or i.status(now) == "active"]
 
-    def rotate(self, selector, grace=timedelta(0)):
+    def rotate(self, selector, grace=timedelta(0), deliver=None):
         """New secret, same id and scopes; expiry restarts from now with the same lifetime. The old secret stays
-        valid for `grace`."""
+        valid for `grace`. `deliver(token)`, if given, runs inside the transaction before it commits: when it raises,
+        nothing is committed."""
         row = self._get(selector)
         ctx = {"token_id": row["id"], "name": row["name"]}
         if row["revoked_at"] is not None:
@@ -290,6 +291,8 @@ class AuthStore:
             self._db.execute("UPDATE tokens SET secret_hash=?, prev_hash=?, prev_valid_until=?, expires_at=? WHERE id=?",
                              (_sha(secret), prev_hash, prev_until, _ts(now + lifetime), row["id"]))
             self._audit("rotate", detail=f"grace={grace}", **ctx)
+            if deliver is not None:
+                deliver(f"nf_{row['id']}_{secret}")
         return row["id"], f"nf_{row['id']}_{secret}"
 
     def revoke(self, selector):
