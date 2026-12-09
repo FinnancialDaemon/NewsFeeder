@@ -497,6 +497,29 @@ def test_create_file_keyboard_interrupt_after_commit_propagates(inst, tmp_path, 
     assert path.exists() and "commit outcome unknown" in capsys.readouterr().err
 
 
+def test_create_file_interrupt_during_commit_probe_propagates_and_keeps_file(inst, tmp_path, monkeypatch, capsys):
+    """A COMMIT failed; Ctrl-C arrives during the outcome probe: that interrupt (not the earlier error) propagates, the file
+    is kept and the stderr note is printed."""
+    from newsfeeder import auth as auth_mod
+    orig = auth_mod.AuthStore.create
+
+    def fails_after_write(self, name, scopes, ttl=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise RuntimeError("commit failed")
+        return orig(self, name, scopes, ttl=ttl, deliver=d)
+
+    def interrupted(self):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(auth_mod.AuthStore, "create", fails_after_write)
+    monkeypatch.setattr(auth_mod.AuthStore, "end_failed_transaction", interrupted)
+    path = tmp_path.resolve() / "k.token"
+    args = news_cli.build_parser().parse_args(["tokens", "create", "mcp", "--ttl", "30d", "--file", str(path)])
+    with pytest.raises(KeyboardInterrupt):
+        news_cli.run(args, inst, out=lambda l: None)
+    assert path.exists() and "commit outcome unknown" in capsys.readouterr().err
+
+
 def test_create_file_path_hardening(inst, tmp_path):
     import os
     base = tmp_path.resolve()

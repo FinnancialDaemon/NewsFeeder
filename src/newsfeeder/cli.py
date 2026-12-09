@@ -793,12 +793,19 @@ def _settle(auth, path, state, e, committed):
     or the token is proven not to have committed; in doubt it is kept. Never returns: re-raises or raises ValueError."""
     if state["created"]:
         proven_absent = not state["delivered"]
+        probe_interrupt = None
         if state["delivered"]:
             try:
                 auth.end_failed_transaction()          # a failed COMMIT can leave the transaction open and its rows readable
                 proven_absent = committed(state["token"]) is False
-            except BaseException:
+            except Exception:
                 proven_absent = False
+            except BaseException as intr:              # Ctrl-C / SystemExit during the probe: keep the file, propagate it
+                proven_absent = False
+                probe_interrupt = intr
+        if probe_interrupt is not None:
+            print(f"commit outcome unknown: the new secret file was kept at {path}", file=sys.stderr)
+            raise probe_interrupt
         if proven_absent:
             path.unlink(missing_ok=True)
         elif isinstance(e, Exception):
@@ -832,7 +839,7 @@ def _create_to_file(auth, name, scopes, ttl, file):
     return str(path)
 
 
-def _rotate_to_file(auth, name, grace, file, out):
+def _rotate_to_file(auth, name, grace, file):
     """Rotate and write the new secret only to `file`: new, mode 600, no link, fsynced, inside the rotation's transaction.
     The file is unlinked only if this call created it and the rotation is known not to have committed (decided by the
     delivered secret's hash after rolling back any open transaction). Returns the path."""
@@ -894,7 +901,7 @@ def _tokens(args, instance, clock, out):
                 _, token = auth.rotate(args.name, grace)
                 out(token)
             else:
-                out(_rotate_to_file(auth, args.name, grace, args.file, out))
+                out(_rotate_to_file(auth, args.name, grace, args.file))
         elif args.json:
             if not USER_RE.match(args.user):
                 raise ValueError("bad user name: lowercase letter first, then letters, digits, '-' or '_', max 24")
