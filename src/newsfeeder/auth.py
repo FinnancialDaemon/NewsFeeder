@@ -182,8 +182,9 @@ class AuthStore:
         return row
 
     # ---- operations ----------------------------------------------------------------------
-    def create(self, name, scopes=("read:untrusted",), ttl=None):
-        """Create a token. Returns (id, token_string); the string is shown once and never stored."""
+    def create(self, name, scopes=("read:untrusted",), ttl=None, deliver=None):
+        """Create a token. Returns (id, token_string); the string is shown once and never stored.
+        `deliver(token)`, if given, runs inside the transaction before it commits: when it raises, nothing is created."""
         def deny(message):
             self._deny("create", message, name=name)
 
@@ -212,6 +213,8 @@ class AuthStore:
                                  "VALUES (?,?,?,?,?,?)",
                                  (token_id, name, json.dumps(scopes), _sha(secret), _ts(now), _ts(now + ttl)))
                 self._audit("create", token_id=token_id, name=name, detail=f"scopes={','.join(scopes)} ttl={ttl}")
+                if deliver is not None:
+                    deliver(f"nf_{token_id}_{secret}")
         except self._integrity:  # another process created the same name between our check and insert
             deny(f"an active token named {name!r} exists; revoke or rotate it first")
         return token_id, f"nf_{token_id}_{secret}"

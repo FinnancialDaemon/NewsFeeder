@@ -1,5 +1,6 @@
 """The `newsfeeder` command line, with a fake fetcher (no network)."""
 import inspect
+import sqlite3
 
 import pytest
 
@@ -181,11 +182,11 @@ def test_stored_name_is_picked_up_by_the_tagger_end_to_end(inst):
 
 
 def test_tokens_create_list_rotate_revoke_audit(inst):
-    code, text = cli(inst, "tokens", "create", "analyst")
+    code, text = cli(inst, "tokens", "create", "analyst", "--ttl", "30d")
     token = text.splitlines()[0]
     assert code == 0 and token.startswith("nf_")
     assert "analyst" in cli(inst, "tokens", "list")[1] and token not in cli(inst, "tokens", "list")[1]
-    assert cli(inst, "tokens", "create", "analyst")[0] == 1                      # active name exists
+    assert cli(inst, "tokens", "create", "analyst", "--ttl", "30d")[0] == 1                      # active name exists
     code, text = cli(inst, "tokens", "rotate", "analyst")
     assert code == 0 and text.splitlines()[0] != token
     assert cli(inst, "tokens", "revoke", "analyst")[0] == 0
@@ -194,14 +195,22 @@ def test_tokens_create_list_rotate_revoke_audit(inst):
     assert (inst.auth_db.stat().st_mode & 0o777) == 0o600
 
 
+def test_tokens_create_requires_ttl(inst):
+    for extra in ([], ["--file", str(inst.home / "secrets" / "n.token")]):
+        code, out = cli(inst, "tokens", "create", "nottl", *extra)
+        assert code != 0 and "--ttl" in out and len(out.strip().splitlines()) == 1
+    assert "nottl" not in cli(inst, "tokens", "list")[1] and not (inst.home / "secrets" / "n.token").exists()
+    assert cli(inst, "tokens", "create", "nottl", "--ttl", "91d")[0] == 1                      # the 90 day maximum stays
+    assert cli(inst, "tokens", "create", "nottl", "--ttl", "90d")[0] == 0
+
 def test_tokens_create_file_writes_mode_600_and_prints_no_token(inst):
     path = inst.home / "secrets" / "mcp.token"
-    code, out = cli(inst, "tokens", "create", "mcp", "--file", str(path))
+    code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
     assert code == 0 and "nf_" not in out and str(path) in out
     token = path.read_text().strip()
     assert token.startswith("nf_") and len(token.split()) == 1
     assert (path.stat().st_mode & 0o777) == 0o600
-    code, out = cli(inst, "tokens", "create", "mcp2", "--file", str(path))      # never overwrites
+    code, out = cli(inst, "tokens", "create", "mcp2", "--ttl", "30d", "--file", str(path))      # never overwrites
     assert code == 1 and "already exists" in out
     assert path.read_text().strip() == token
     code, out = cli(inst, "tokens", "list")
@@ -229,7 +238,7 @@ def test_sources_enable_refuses_unbounded_interval(inst, bad):
 
 
 def test_tokens_rotate_file_writes_new_secret_only_to_the_file(inst):
-    cli(inst, "tokens", "create", "mcp")
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
     path = inst.home / "secrets" / "rot.token"
     code, out = cli(inst, "tokens", "rotate", "mcp", "--grace", "1h", "--file", str(path))
     assert code == 0 and out.strip() == str(path) and "nf_" not in out
@@ -240,7 +249,7 @@ def test_tokens_rotate_file_writes_new_secret_only_to_the_file(inst):
 
 
 def test_tokens_rotate_file_refuses_empty_symlink_and_long_grace_and_commits_nothing(inst):
-    cli(inst, "tokens", "create", "mcp")
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
     target = inst.home / "target"
     link = inst.home / "link"
     link.symlink_to(target)
@@ -259,9 +268,9 @@ def test_tokens_rotate_file_refuses_empty_symlink_and_long_grace_and_commits_not
 
 def test_tokens_audit_user_json_lists_that_users_tokens_without_secrets(inst):
     import json
-    code, text = cli(inst, "tokens", "create", "alice.newsfeeder")
+    code, text = cli(inst, "tokens", "create", "alice.newsfeeder", "--ttl", "30d")
     secret = text.splitlines()[0]
-    cli(inst, "tokens", "create", "bob.newsfeeder")
+    cli(inst, "tokens", "create", "bob.newsfeeder", "--ttl", "30d")
     code, out = cli(inst, "tokens", "audit", "--user", "alice", "--json")
     rows = json.loads(out)
     assert code == 0 and [r["name"] for r in rows] == ["alice.newsfeeder"]
@@ -278,7 +287,7 @@ def test_tokens_audit_user_json_lists_that_users_tokens_without_secrets(inst):
 def test_rotate_file_path_hardening(inst, tmp_path):
     import os
     base = tmp_path.resolve()
-    cli(inst, "tokens", "create", "mcp")
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
     assert cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/a/../x.token")[0] == 1
     real = base / "real"
     real.mkdir()
@@ -300,7 +309,7 @@ def test_rotate_file_cleanup_rules(inst, tmp_path, monkeypatch):
     import os
     from newsfeeder import auth as auth_mod
     base = tmp_path.resolve()
-    cli(inst, "tokens", "create", "mcp")
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
     # fsync happens before the commit
     calls = []
     real_fsync = os.fsync
@@ -340,7 +349,7 @@ def test_rotate_file_cleanup_rules(inst, tmp_path, monkeypatch):
 def test_rotate_file_kept_when_commit_outcome_is_unknown(inst, tmp_path, monkeypatch):
     from newsfeeder import auth as auth_mod
     base = tmp_path.resolve()
-    cli(inst, "tokens", "create", "mcp")
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
     orig = auth_mod.AuthStore.rotate
 
     def commits_then_raises(self, sel, grace=None, deliver=None):
@@ -360,21 +369,50 @@ def test_rotate_file_kept_when_commit_outcome_is_unknown(inst, tmp_path, monkeyp
 def test_create_file_path_hardening(inst, tmp_path):
     import os
     base = tmp_path.resolve()
-    assert cli(inst, "tokens", "create", "t1", "--file", f"{base}/a/../x.token")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/a/../x.token")[0] == 1
     real = base / "real"
     real.mkdir()
     (base / "lnk").symlink_to(real)
     (real / "sub").mkdir()
-    assert cli(inst, "tokens", "create", "t1", "--file", f"{base}/lnk/x.token")[0] == 1
-    assert cli(inst, "tokens", "create", "t1", "--file", f"{base}/lnk/sub/x.token")[0] == 1
-    assert cli(inst, "tokens", "create", "t1", "--file", "")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/lnk/x.token")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/lnk/sub/x.token")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", "")[0] == 1
     assert not (real / "x.token").exists() and not (real / "sub" / "x.token").exists()
     assert "t1" not in cli(inst, "tokens", "list")[1]                       # refused before any token was made
     old = os.umask(0o022)
     try:
-        code, _ = cli(inst, "tokens", "create", "t1", "--file", f"{base}/n1/n2/x.token")
+        code, _ = cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/n1/n2/x.token")
     finally:
         os.umask(old)
     assert code == 0
     assert (base / "n1").stat().st_mode & 0o777 == 0o700 and (base / "n1" / "n2").stat().st_mode & 0o777 == 0o700
     assert (base / "n1" / "n2" / "x.token").stat().st_mode & 0o777 == 0o600
+
+
+def test_create_file_write_failure_in_read_only_dir_leaves_no_token(inst, tmp_path):
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(ro / "x.token"))
+        assert code == 1 and "cannot write" in out and "nf_" not in out
+        assert not (ro / "x.token").exists()
+        assert "mcp" not in cli(inst, "tokens", "list")[1]
+        rows = sqlite3.connect(inst.auth_db).execute("SELECT COUNT(*) FROM tokens").fetchone()[0]
+        assert rows == 0
+        assert cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(tmp_path / "ok.token"))[0] == 0   # the name is free again
+    finally:
+        ro.chmod(0o700)
+
+
+def test_create_file_kept_when_outcome_unknown(inst, tmp_path, monkeypatch):
+    from newsfeeder.auth import AuthStore
+    real = AuthStore.create
+
+    def fake(self, name, scopes=("read:untrusted",), ttl=None, deliver=None):
+        real(self, name, scopes, ttl, deliver)
+        raise RuntimeError("connection lost")
+    monkeypatch.setattr(AuthStore, "create", fake)
+    path = tmp_path / "c.token"
+    code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
+    assert code == 1 and path.exists() and "kept" in out

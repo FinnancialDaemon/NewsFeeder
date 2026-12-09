@@ -364,7 +364,7 @@ if [ -n "$TOKEN_PATH" ]; then
   if [ -e "$TOKEN_PATH" ]; then
     echo "token file $TOKEN_PATH already exists: left alone (remove it first, or use 'newsfeeder tokens rotate')"
   else
-    step tokens create "$TOKEN_NAME" --file "$TOKEN_PATH"; nf tokens create "$TOKEN_NAME" --file "$TOKEN_PATH"
+    step tokens create "$TOKEN_NAME" --ttl 30d --file "$TOKEN_PATH"; nf tokens create "$TOKEN_NAME" --ttl 30d --file "$TOKEN_PATH"
   fi
 fi
 
@@ -389,7 +389,7 @@ echo "Next commands:"
 echo "  start the daemon:  $CMD start        (foreground: $CMD run; stop: $CMD stop)"
 echo "  crawl once:        $CMD crawl once"
 echo "  read the news:     $CMD news --window 1d"
-echo "  REST:              curl -H \"Authorization: Bearer \$TOKEN\" http://127.0.0.1:<port>/v1/news?window=1d   (see: $CMD tokens create NAME)"
+echo "  REST:              curl -H \"Authorization: Bearer \$TOKEN\" http://127.0.0.1:<port>/v1/news?window=1d   (see: $CMD tokens create NAME --ttl 30d)"
 
 if [ "$REG" = 1 ]; then
   MCP_CMD="claude mcp add newsfeeder -- $CMD"

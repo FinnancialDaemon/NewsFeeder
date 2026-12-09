@@ -238,7 +238,7 @@ def test_cli_command_with_a_missing_token_explains_and_prints_nothing_on_stdout(
     assert news_cli.run(args, inst) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "tokens create mcp --file" in captured.err
+    assert "tokens create mcp --ttl 30d --file" in captured.err
 
 
 def test_without_the_mcp_package_the_command_explains_and_the_rest_still_imports(tmp_path, monkeypatch, capsys):

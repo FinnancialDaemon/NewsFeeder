@@ -545,8 +545,8 @@ def test_end_to_end_with_real_eventhub(tmp_path):
     def hub(*a, check=True):
         return subprocess.run([str(EVENTHUB), "--port", str(port), *a], env=env, capture_output=True, text=True, timeout=30, check=check)
     tf = tmp_path / "pub.token"
-    hub("tokens", "create", "nf", "--scopes", "publish", "--source", "newsfeeder", "--file", str(tf))
-    hub("tokens", "create", "reader", "--scopes", "read", "--file", str(tmp_path / "read.token"))
+    hub("tokens", "create", "nf", "--ttl", "30d", "--scopes", "publish", "--source", "newsfeeder", "--file", str(tf))
+    hub("tokens", "create", "reader", "--ttl", "30d", "--scopes", "read", "--file", str(tmp_path / "read.token"))
     hub("watch", "add", "NVDA")
     hub("start")
     try:

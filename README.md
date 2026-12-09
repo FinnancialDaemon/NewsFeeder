@@ -35,11 +35,11 @@ The same steps by hand, with the command line the scripts wrap:
     newsfeeder watch add NVDA Nvidia
     newsfeeder crawl once                     # fetch now
     newsfeeder start                          # background daemon on 127.0.0.1:8701
-    newsfeeder tokens create analyst          # shown once; send it as a Bearer token
+    newsfeeder tokens create analyst --ttl 30d          # shown once; send it as a Bearer token
     curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8701/v1/news?window=1d&limit=20"
 
     # for an agent (read-only tools over the same API; see docs/mcp.md)
-    newsfeeder tokens create mcp --file ~/.newsfeeder/secrets/mcp.token
+    newsfeeder tokens create mcp --ttl 30d --file ~/.newsfeeder/secrets/mcp.token
     claude mcp add newsfeeder -- $PWD/.venv/bin/newsfeeder mcp
 
 Tests: `./install.sh --with-tests && .venv/bin/pytest` (no network).

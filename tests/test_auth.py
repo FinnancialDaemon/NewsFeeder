@@ -59,3 +59,18 @@ def test_rotate_with_grace(env):
         a.verify(old)
     with pytest.raises(AuthError, match="grace too long"):
         a.rotate("a", timedelta(days=3))
+
+
+def test_create_deliver_runs_before_commit_and_failure_rolls_back(env):
+    _, a = env
+    seen = []
+    _, token = a.create("one", ttl="30d", deliver=seen.append)
+    assert seen == [token] and a.verify(token, "read:untrusted").name == "one"
+
+    def boom(_token):
+        raise OSError("disk full")
+    with pytest.raises(OSError):
+        a.create("two", ttl="30d", deliver=boom)
+    assert [t.name for t in a.list()] == ["one"]
+    assert all("two" not in r.detail and r.name != "two" for r in a.audit() if r.event == "create")
+    a.create("two", ttl="30d")                      # the name is still free

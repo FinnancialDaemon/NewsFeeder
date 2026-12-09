@@ -18,7 +18,7 @@
     market show|set [--tz --open --close --lead-minutes --offhours-interval]|holidays list|examples|add DATE --kind closed|early [--close HH:MM] [--name T]|rm DATE|reset   (market clock)
     status
     db status|use sqlite|postgres|test|prepare|migrate   (storage backend: SQLite default, optional PostgreSQL)
-    tokens create NAME [--ttl 30d]|list|revoke NAME|rotate NAME [--grace 1h] [--file PATH]|audit [--failed] [--user NAME --json]
+    tokens create NAME --ttl 30d|list|revoke NAME|rotate NAME [--grace 1h] [--file PATH]|audit [--failed] [--user NAME --json]
 
 Mechanism vs politics: which sources run, how often, which domains may be fetched, which symbols are watched and the
 company names used for matching are the user's choices, stored in `news.db` (settings). Nothing is enabled by default;
@@ -742,7 +742,7 @@ def _mcp(args, instance):
         print("error: the mcp package is not installed; run: pip install -e '.[mcp]'", file=sys.stderr)
         return 1
     except SystemExit as e:
-        print(f"error: {e}; create one with: newsfeeder tokens create mcp --file {token_file}", file=sys.stderr)
+        print(f"error: {e}; create one with: newsfeeder tokens create mcp --ttl 30d --file {token_file}", file=sys.stderr)
         return 1
 
 
@@ -766,6 +766,47 @@ def _make_parents(parent):
     for d in reversed([a for a in [parent, *parent.parents] if not a.exists()]):
         d.mkdir(mode=0o700)
         os.chmod(d, 0o700)
+
+
+def _create_to_file(auth, name, scopes, ttl, file):
+    """Create a token and write its secret only to `file` (new, mode 600, no link, fsynced), inside the creation's transaction:
+    a failed write commits nothing. The file is removed only if this call created it and the token is known not to have
+    committed; if the commit outcome is unknown the file is kept."""
+    if not file or not file.strip():
+        raise ValueError("--file needs a path")
+    path = _check_token_path(Path(file).expanduser())
+    if os.path.lexists(path):
+        raise ValueError(f"{path} already exists; remove it first or rotate the token")
+    active = lambda: any(t.name == name and t.revoked_at is None for t in auth.list())
+    before = active()
+    state = {"created": False, "delivered": False}
+
+    def deliver(token):
+        try:
+            _make_parents(path.parent)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            state["created"] = True
+            with os.fdopen(fd, "w") as f:
+                f.write(token + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            raise ValueError(f"cannot write {path}: {e.strerror}; no token was created") from None
+        state["delivered"] = True
+
+    try:
+        auth.create(name, scopes, ttl, deliver=deliver)
+    except BaseException as e:
+        if state["created"]:
+            try:
+                unchanged = active() == before
+            except BaseException:
+                unchanged = False
+            if not state["delivered"] or unchanged:
+                path.unlink(missing_ok=True)
+            else:
+                raise ValueError(f"the commit outcome is unknown ({type(e).__name__}); the file was kept at {path}") from None
+        raise
 
 
 def _rotate_to_file(auth, name, grace, file, out):
@@ -822,29 +863,14 @@ def _tokens(args, instance, clock, out):
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
+            if args.ttl is None:
+                out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
+                return 2
             if args.file is not None:
-                if not args.file.strip():
-                    raise ValueError("--file needs a path")
-                path = _check_token_path(Path(args.file).expanduser())
-                if os.path.lexists(path):
-                    raise ValueError(f"{path} already exists; remove it first or rotate the token")
-            _, token = auth.create(args.name, args.scopes, args.ttl)
-            if args.file is not None:
-                created = False
-                try:
-                    _make_parents(path.parent)
-                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                    created = True
-                    with os.fdopen(fd, "w") as f:
-                        f.write(token + "\n")
-                        f.flush()
-                        os.fsync(f.fileno())
-                except BaseException:
-                    if created:
-                        path.unlink(missing_ok=True)
-                    raise
-                out(f"token {args.name} written to {path} (mode 600); it is not shown")
+                _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
+                out(f"token {args.name} written to {_check_token_path(Path(args.file).expanduser())} (mode 600); it is not shown")
             else:
+                _, token = auth.create(args.name, args.scopes, args.ttl)
                 out(token)
                 out("this is the only time the token is shown; give it to the reader as a Bearer token", )
         elif cmd == "list":
@@ -1035,7 +1061,7 @@ def build_parser():
     tc = ts.add_parser("create", help="create a token (shown once)")
     tc.add_argument("name")
     tc.add_argument("--scopes", default="read:untrusted", help="comma list; default read:untrusted")
-    tc.add_argument("--ttl", help="for example 30d (default 30d, maximum 90d)")
+    tc.add_argument("--ttl", help="required, for example 30d (maximum 90d)")
     tc.add_argument("--file", help="write the token to this new file (mode 600) instead of printing it")
     ts.add_parser("list")
     ts.add_parser("revoke").add_argument("name")
