@@ -350,23 +350,135 @@ def test_rotate_file_cleanup_rules(inst, tmp_path, monkeypatch):
 
 
 def test_rotate_file_kept_when_commit_outcome_is_unknown(inst, tmp_path, monkeypatch):
+    """Same handling as create: an Exception after the commit is a clean exit 1 naming the kept file, no traceback."""
     from newsfeeder import auth as auth_mod
-    base = tmp_path.resolve()
     cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
     orig = auth_mod.AuthStore.rotate
 
     def commits_then_raises(self, sel, grace=None, deliver=None):
-        orig(self, sel, grace, deliver=deliver)          # committed: the old secret is no longer the live one
+        orig(self, sel, grace, deliver=deliver)
         raise RuntimeError("late failure")
     monkeypatch.setattr(auth_mod.AuthStore, "rotate", commits_then_raises)
-    path = base / "k.token"
-    lines = []
+    path = tmp_path.resolve() / "k.token"
+    code, text = cli(inst, "tokens", "rotate", "mcp", "--file", str(path))
+    assert code == 1 and path.exists()
+    assert "the commit outcome is unknown (RuntimeError)" in text and str(path) in text
+
+
+def test_rotate_file_keyboard_interrupt_after_commit_propagates(inst, tmp_path, monkeypatch, capsys):
+    from newsfeeder import auth as auth_mod
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    orig = auth_mod.AuthStore.rotate
+
+    def commits_then_interrupts(self, sel, grace=None, deliver=None):
+        orig(self, sel, grace, deliver=deliver)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", commits_then_interrupts)
+    path = tmp_path.resolve() / "k.token"
     args = news_cli.build_parser().parse_args(["tokens", "rotate", "mcp", "--file", str(path)])
-    try:
-        news_cli.run(args, inst, out=lines.append)
-    except RuntimeError:
-        pass
-    assert path.exists() and any("commit outcome unknown" in l and str(path) in l for l in lines)
+    with pytest.raises(KeyboardInterrupt):
+        news_cli.run(args, inst, out=lambda l: None)
+    assert path.exists() and "commit outcome unknown" in capsys.readouterr().err
+
+
+def test_rotate_file_removed_when_rotation_did_not_commit(inst, tmp_path, monkeypatch):
+    from newsfeeder import auth as auth_mod
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    orig = auth_mod.AuthStore.rotate
+
+    def fails_after_write(self, sel, grace=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise RuntimeError("commit")
+        return orig(self, sel, grace, deliver=d)
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", fails_after_write)
+    p1 = tmp_path.resolve() / "a.token"
+    with pytest.raises(RuntimeError):
+        cli(inst, "tokens", "rotate", "mcp", "--file", str(p1))
+    assert not p1.exists()
+
+
+def test_create_file_commit_failure_leaving_transaction_open_removes_file(inst, tmp_path, monkeypatch):
+    """A COMMIT that raises can leave the transaction open; its uncommitted row is readable on the same connection.
+    The outcome must be read after a rollback: the token did not commit, so the dead secret file is removed."""
+    import sqlite3
+    from newsfeeder import auth as auth_mod
+
+    class NoCommit:
+        def __init__(self, db):
+            self._db = db
+        def __getattr__(self, n):
+            return getattr(self._db, n)
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            if exc[0] is None:
+                raise sqlite3.OperationalError("database is locked")     # COMMIT failed: no rollback, transaction stays open
+            self._db.rollback()
+            return False
+    orig = auth_mod.AuthStore.create
+
+    def create(self, *a, **kw):
+        self._db = NoCommit(self._db)
+        return orig(self, *a, **kw)
+    monkeypatch.setattr(auth_mod.AuthStore, "create", create)
+    path = tmp_path.resolve() / "k.token"
+    with pytest.raises(sqlite3.OperationalError):
+        cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
+    assert not path.exists()
+
+
+def _other_store(inst):
+    from newsfeeder.auth import AuthStore
+    return AuthStore(inst.auth_db, FakeClock())
+
+
+def test_create_file_decided_by_token_id_not_by_name_set(inst, tmp_path, monkeypatch):
+    """Another process creating the same name must not be mistaken for our outcome, in either direction."""
+    from newsfeeder import auth as auth_mod
+    orig = auth_mod.AuthStore.create
+
+    # (1) our creation did not commit, someone else created the same name meanwhile: our file is dead and is removed
+    def fails_then_other_creates(self, name, scopes, ttl=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise RuntimeError("write failed")
+        try:
+            return orig(self, name, scopes, ttl=ttl, deliver=d)
+        finally:
+            other = _other_store(inst)
+            orig(other, name, scopes, ttl=ttl)
+            other.close()
+    monkeypatch.setattr(auth_mod.AuthStore, "create", fails_then_other_creates)
+    p1 = tmp_path.resolve() / "one.token"
+    with pytest.raises(RuntimeError):
+        cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(p1))
+    assert not p1.exists()
+
+    # (2) our creation committed, then it was revoked and the name recreated: ours is still in the database, file kept
+    def commits_then_revoke_recreate(self, name, scopes, ttl=None, deliver=None):
+        tid, tok = orig(self, name, scopes, ttl=ttl, deliver=deliver)
+        other = _other_store(inst)
+        other.revoke(tid)
+        orig(other, name + "2", scopes, ttl=ttl)
+        other.close()
+        raise RuntimeError("late failure")
+    monkeypatch.setattr(auth_mod.AuthStore, "create", commits_then_revoke_recreate)
+    p2 = tmp_path.resolve() / "two.token"
+    assert cli(inst, "tokens", "create", "svc", "--ttl", "30d", "--file", str(p2))[0] == 1
+    assert p2.exists()
+
+
+def test_create_file_nothing_delivered_does_not_query_tokens(inst, tmp_path, monkeypatch):
+    import os
+    from newsfeeder import auth as auth_mod
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(5, "I/O error")))
+    def no_list(self, *a, **k):
+        raise AssertionError("list() must not be called when nothing was delivered")
+    monkeypatch.setattr(auth_mod.AuthStore, "list", no_list)
+    path = tmp_path.resolve() / "k.token"
+    code, _ = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
+    assert code == 1 and not path.exists()
 
 
 def test_create_file_keyboard_interrupt_after_commit_propagates(inst, tmp_path, monkeypatch, capsys):

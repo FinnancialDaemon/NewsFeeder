@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from newsfeeder import config, counts as counts_mod, daemon, lookup as lookup_mod, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
-from newsfeeder.auth import AuthStore, parse_ttl
+from newsfeeder.auth import AuthStore, _parse_token, _sha, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError, check_interval
 from newsfeeder.fetch import PLACEHOLDER_CONTACT, check_symbol, resolve_contact, valid_contact
@@ -768,20 +768,9 @@ def _make_parents(parent):
         os.chmod(d, 0o700)
 
 
-def _create_to_file(auth, name, scopes, ttl, file):
-    """Create a token and write its secret only to `file` (new, mode 600, no link, fsynced), inside the creation's transaction:
-    a failed write commits nothing. The file is removed only if this call created it and the token is known not to have
-    committed; if the commit outcome is unknown the file is kept."""
-    if not file or not file.strip():
-        raise ValueError("--file needs a path")
-    path = _check_token_path(Path(file).expanduser())
-    if os.path.lexists(path):
-        raise ValueError(f"{path} already exists; remove it first or rotate the token")
-    # Compared by token id, so a concurrent revoke-and-recreate of the same name is not mistaken for no change.
-    active = lambda: {t.id for t in auth.list() if t.name == name and t.revoked_at is None}
-    before = active()
-    state = {"created": False, "delivered": False}
-
+def _deliver_to(path, state, what):
+    """The `deliver` callback shared by create and rotate: write the token to a new 0600 file (no link, fsynced) and record
+    in `state` the token it carried and whether this call created the file."""
     def deliver(token):
         try:
             _make_parents(path.parent)
@@ -792,30 +781,61 @@ def _create_to_file(auth, name, scopes, ttl, file):
                 f.flush()
                 os.fsync(f.fileno())
         except OSError as e:
-            raise ValueError(f"cannot write {path}: {e.strerror or e}; no token was created") from None
+            raise ValueError(f"cannot write {path}: {e.strerror or e}; {what}") from None
+        state["token"] = token
         state["delivered"] = True
+    return deliver
+
+
+def _settle(auth, path, state, e, committed):
+    """A create/rotate raised after the file may have been written. `committed(token)` says, from a clean read, whether the
+    delivered token is in the database: True, False, or raises (unknown). The file is removed only when nothing was delivered
+    or the token is proven not to have committed; in doubt it is kept. Never returns: re-raises or raises ValueError."""
+    if state["created"]:
+        proven_absent = not state["delivered"]
+        if state["delivered"]:
+            try:
+                auth.end_failed_transaction()          # a failed COMMIT can leave the transaction open and its rows readable
+                proven_absent = committed(state["token"]) is False
+            except BaseException:
+                proven_absent = False
+        if proven_absent:
+            path.unlink(missing_ok=True)
+        elif isinstance(e, Exception):
+            raise ValueError(f"the commit outcome is unknown ({type(e).__name__}); the file was kept at {path}") from None
+        else:                                           # Ctrl-C / SystemExit keep their meaning; only warn, then propagate
+            print(f"commit outcome unknown: the new secret file was kept at {path}", file=sys.stderr)
+    raise e
+
+
+def _create_to_file(auth, name, scopes, ttl, file):
+    """Create a token and write its secret only to `file` (new, mode 600, no link, fsynced), inside the creation's transaction:
+    a failed write commits nothing. The file is removed only if this call created it and the token is known not to have
+    committed (decided by the delivered token id after rolling back any open transaction); otherwise it is kept."""
+    if not file or not file.strip():
+        raise ValueError("--file needs a path")
+    path = _check_token_path(Path(file).expanduser())
+    if os.path.lexists(path):
+        raise ValueError(f"{path} already exists; remove it first or rotate the token")
+    state = {"created": False, "delivered": False}
+
+    def committed(token):
+        parsed = _parse_token(token)
+        if parsed is None:
+            raise ValueError("unparseable delivered token")
+        return parsed[0] in {t.id for t in auth.list()}     # any row with this id: committed (even if revoked since)
 
     try:
-        auth.create(name, scopes, ttl=ttl, deliver=deliver)
+        auth.create(name, scopes, ttl=ttl, deliver=_deliver_to(path, state, "no token was created"))
     except BaseException as e:
-        if state["created"]:
-            try:
-                unchanged = active() == before
-            except BaseException:
-                unchanged = False
-            if not state["delivered"] or unchanged:
-                path.unlink(missing_ok=True)
-            elif isinstance(e, Exception):
-                raise ValueError(f"the commit outcome is unknown ({type(e).__name__}); the file was kept at {path}") from None
-            else:                                           # Ctrl-C / SystemExit keep their meaning; only warn, then propagate
-                print(f"commit outcome unknown: the new secret file was kept at {path}", file=sys.stderr)
-        raise
+        _settle(auth, path, state, e, committed)
     return str(path)
 
 
 def _rotate_to_file(auth, name, grace, file, out):
     """Rotate and write the new secret only to `file`: new, mode 600, no link, fsynced, inside the rotation's transaction.
-    The file is unlinked only if this call created it and the rotation is known not to have committed. Returns the path."""
+    The file is unlinked only if this call created it and the rotation is known not to have committed (decided by the
+    delivered secret's hash after rolling back any open transaction). Returns the path."""
     if not file or not file.strip():
         raise ValueError("--file needs a path")
     path = _check_token_path(Path(file).expanduser())
@@ -824,37 +844,22 @@ def _rotate_to_file(auth, name, grace, file, out):
     old_hash = auth._get(name)["secret_hash"]
     state = {"created": False, "delivered": False}
 
-    def deliver(token):
-        try:
-            _make_parents(path.parent)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            state["created"] = True
-            with os.fdopen(fd, "w") as f:
-                f.write(token + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-        except OSError as e:
-            raise ValueError(f"cannot write {path}: {e.strerror or e}; no rotation was made") from None
-        state["delivered"] = True
+    def committed(token):
+        parsed = _parse_token(token)
+        if parsed is None:
+            raise ValueError("unparseable delivered token")
+        live = auth._get(parsed[0])["secret_hash"]
+        if live == _sha(parsed[1]):
+            return True
+        if live == old_hash:
+            return False
+        raise ValueError("secret changed by someone else")   # unknown: keep the file
 
     try:
-        auth.rotate(name, grace, deliver=deliver)
-    except BaseException:
-        if state["created"]:
-            if not state["delivered"] or _hash_is(auth, name, old_hash):
-                path.unlink(missing_ok=True)
-            else:
-                out(f"commit outcome unknown: the new secret file was kept at {path}")
-        raise
+        auth.rotate(name, grace, deliver=_deliver_to(path, state, "no rotation was made"))
+    except BaseException as e:
+        _settle(auth, path, state, e, committed)
     return str(path)
-
-
-def _hash_is(auth, name, old_hash):
-    """True when the old secret is still the live one (the rotation did not commit); unknown counts as not committed only if proven."""
-    try:
-        return auth._get(name)["secret_hash"] == old_hash
-    except BaseException:
-        return False
 
 
 def _tokens(args, instance, clock, out):

@@ -150,6 +150,12 @@ class AuthStore:
             self._db.close()
             raise
 
+    def end_failed_transaction(self):
+        """After a failed `with` block (e.g. a COMMIT that raised) make sure no transaction is left open on this connection,
+        so the next read sees only what is really committed. The Postgres wrapper already ended its transaction on exit."""
+        if getattr(self._db, "in_transaction", False):
+            self._db.rollback()
+
     def close(self):
         if self._owns:
             self._db.close()
