@@ -25,9 +25,9 @@ class Env:
         self.auth_db = tmp_path / "auth.db"
         a = AuthStore(self.auth_db, self.clock)
         self.tokens = {
-            "research": a.create("research", ["read", "read:untrusted"])[1],
-            "desk": a.create("desk", ["read"])[1],          # facts-only scope: holds no route
-            "viewer": a.create("viewer", ["read"])[1],
+            "research": a.create("research", ["read", "read:untrusted"], ttl="30d")[1],
+            "desk": a.create("desk", ["read"], ttl="30d")[1],          # facts-only scope: holds no route
+            "viewer": a.create("viewer", ["read"], ttl="30d")[1],
         }
         a.close()
         self.app = NewsApp(NewsContext(self.store, self.auth_db, self.clock))

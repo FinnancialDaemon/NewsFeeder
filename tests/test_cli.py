@@ -409,8 +409,8 @@ def test_create_file_kept_when_outcome_unknown(inst, tmp_path, monkeypatch):
     from newsfeeder.auth import AuthStore
     real = AuthStore.create
 
-    def fake(self, name, scopes=("read:untrusted",), ttl=None, deliver=None):
-        real(self, name, scopes, ttl, deliver)
+    def fake(self, name, scopes=("read:untrusted",), *, ttl, deliver=None):
+        real(self, name, scopes, ttl=ttl, deliver=deliver)
         raise RuntimeError("connection lost")
     monkeypatch.setattr(AuthStore, "create", fake)
     path = tmp_path / "c.token"

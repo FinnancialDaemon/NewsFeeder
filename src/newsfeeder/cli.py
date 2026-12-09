@@ -796,7 +796,7 @@ def _create_to_file(auth, name, scopes, ttl, file):
         state["delivered"] = True
 
     try:
-        auth.create(name, scopes, ttl, deliver=deliver)
+        auth.create(name, scopes, ttl=ttl, deliver=deliver)
     except BaseException as e:
         if state["created"]:
             try:
@@ -872,7 +872,7 @@ def _tokens(args, instance, clock, out):
                 path = _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
                 out(f"token {args.name} written to {path} (mode 600); it is not shown")
             else:
-                _, token = auth.create(args.name, args.scopes, args.ttl)
+                _, token = auth.create(args.name, args.scopes, ttl=args.ttl)
                 out(token)
                 out("this is the only time the token is shown; give it to the reader as a Bearer token", )
         elif cmd == "list":

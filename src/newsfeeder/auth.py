@@ -23,7 +23,7 @@ from newsfeeder.errors import AuthError, ConfigError
 SCHEMA_VERSION = 1
 SCOPES = frozenset({"read", "read:untrusted"})
 DAY = timedelta(days=1)
-MAX_TTL, DEFAULT_TTL = 90 * DAY, 30 * DAY
+MAX_TTL = 90 * DAY
 MAX_GRACE = DAY                       # an old secret never outlives a rotation by more than this
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}\Z")
 ID_RE = re.compile(r"^[0-9a-f]{16}\Z")
@@ -182,7 +182,7 @@ class AuthStore:
         return row
 
     # ---- operations ----------------------------------------------------------------------
-    def create(self, name, scopes=("read:untrusted",), ttl=None, deliver=None):
+    def create(self, name, scopes=("read:untrusted",), *, ttl, deliver=None):
         """Create a token. Returns (id, token_string); the string is shown once and never stored.
         `deliver(token)`, if given, runs inside the transaction before it commits: when it raises, nothing is created."""
         def deny(message):
@@ -197,8 +197,7 @@ class AuthStore:
         if bad:
             deny(f"scope not allowed: {', '.join(bad)}; known: {', '.join(sorted(SCOPES))}")
         try:
-            # DEFAULT_TTL applies to library callers only; the CLI forces --ttl (see cli._tokens).
-            ttl = DEFAULT_TTL if ttl is None else parse_ttl(ttl)
+            ttl = parse_ttl(ttl)      # required: no library default; None is refused
         except AuthError as e:
             deny(str(e))
         if ttl > MAX_TTL:

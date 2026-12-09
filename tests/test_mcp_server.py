@@ -173,7 +173,7 @@ def live(tmp_path):
                                     published_at=when, published_tz="UTC", fetched_at=when)
         store.add_tickers(item_id, [(t, "watchlist_match", 0.9) for t in tickers] or [(None, "watchlist_match", 0.0)])
     auth = AuthStore(tmp_path / "auth.db", clock)
-    tokens = {"ok": auth.create("mcp", ["read:untrusted"])[1], "weak": auth.create("weak", ["read"])[1]}
+    tokens = {"ok": auth.create("mcp", ["read:untrusted"], ttl="30d")[1], "weak": auth.create("weak", ["read"], ttl="30d")[1]}
     auth.close()
     server = news_api.make_server(NewsContext(store, tmp_path / "auth.db", clock))
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)

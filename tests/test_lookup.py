@@ -534,7 +534,7 @@ def api(tmp_path):
     s = NewsStore(tmp_path / "news.db", clock)
     auth = tmp_path / "auth.db"
     a = AuthStore(auth, clock)
-    tokens = {"research": a.create("research", ["read", "read:untrusted"])[1], "desk": a.create("desk", ["read"])[1]}
+    tokens = {"research": a.create("research", ["read", "read:untrusted"], ttl="30d")[1], "desk": a.create("desk", ["read"], ttl="30d")[1]}
     a.close()
     app = NewsApp(NewsContext(s, auth, clock))
 

@@ -196,7 +196,7 @@ def test_tokens_cli_uses_postgres_and_never_leaks_the_secret(pg, tmp_path):
         with pytest.raises(AuthError):
             auth.verify(token[:-1] + ("0" if token[-1] != "0" else "1"))
         with pytest.raises(AuthError, match="active token named"):
-            auth.create("reader")                                       # the unique index, through IntegrityError
+            auth.create("reader", ttl="30d")                                       # the unique index, through IntegrityError
         dump = " ".join(str(v) for t in ("tokens", "audit") for r in store.db.execute(f"SELECT * FROM {t}") for v in r)
         assert token.split("_", 2)[2] not in dump
     finally:
@@ -288,7 +288,7 @@ def _fill(inst):
     lists.add_members(s, "mine", ["AAA", "BBB"], **A)
     lists.remove_members(s, "mine", ["BBB"], **A)
     auth = AuthStore(inst.auth_db, clock)
-    _, token = auth.create("reader")
+    _, token = auth.create("reader", ttl="30d")
     auth.verify(token, "read:untrusted")
     auth.close()
     s.close()

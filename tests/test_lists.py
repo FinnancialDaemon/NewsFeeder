@@ -326,7 +326,7 @@ class Env:
         self.clock = FakeClock(T0)
         self.store = NewsStore(tmp_path / "news.db", self.clock)
         a = AuthStore(tmp_path / "auth.db", self.clock)
-        self.token = a.create("research", ["read:untrusted"])[1]
+        self.token = a.create("research", ["read:untrusted"], ttl="30d")[1]
         a.close()
         self.app = NewsApp(NewsContext(self.store, tmp_path / "auth.db", self.clock))
         lists.create_list(self.store, "semis", "chips", **A)
