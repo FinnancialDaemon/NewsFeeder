@@ -805,8 +805,10 @@ def _create_to_file(auth, name, scopes, ttl, file):
                 unchanged = False
             if not state["delivered"] or unchanged:
                 path.unlink(missing_ok=True)
-            else:
+            elif isinstance(e, Exception):
                 raise ValueError(f"the commit outcome is unknown ({type(e).__name__}); the file was kept at {path}") from None
+            else:                                           # Ctrl-C / SystemExit keep their meaning; only warn, then propagate
+                print(f"commit outcome unknown: the new secret file was kept at {path}", file=sys.stderr)
         raise
     return str(path)
 

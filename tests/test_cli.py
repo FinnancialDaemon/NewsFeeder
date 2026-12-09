@@ -369,6 +369,22 @@ def test_rotate_file_kept_when_commit_outcome_is_unknown(inst, tmp_path, monkeyp
     assert path.exists() and any("commit outcome unknown" in l and str(path) in l for l in lines)
 
 
+def test_create_file_keyboard_interrupt_after_commit_propagates(inst, tmp_path, monkeypatch, capsys):
+    """Ctrl-C after the commit is not turned into a ValueError: it propagates and the kept file is announced."""
+    from newsfeeder import auth as auth_mod
+    orig = auth_mod.AuthStore.create
+
+    def commits_then_interrupts(self, *a, **kw):
+        orig(self, *a, **kw)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(auth_mod.AuthStore, "create", commits_then_interrupts)
+    path = tmp_path.resolve() / "k.token"
+    args = news_cli.build_parser().parse_args(["tokens", "create", "mcp", "--ttl", "30d", "--file", str(path)])
+    with pytest.raises(KeyboardInterrupt):
+        news_cli.run(args, inst, out=lambda l: None)
+    assert path.exists() and "commit outcome unknown" in capsys.readouterr().err
+
+
 def test_create_file_path_hardening(inst, tmp_path):
     import os
     base = tmp_path.resolve()
