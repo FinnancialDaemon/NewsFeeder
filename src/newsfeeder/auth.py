@@ -197,6 +197,7 @@ class AuthStore:
         if bad:
             deny(f"scope not allowed: {', '.join(bad)}; known: {', '.join(sorted(SCOPES))}")
         try:
+            # DEFAULT_TTL applies to library callers only; the CLI forces --ttl (see cli._tokens).
             ttl = DEFAULT_TTL if ttl is None else parse_ttl(ttl)
         except AuthError as e:
             deny(str(e))

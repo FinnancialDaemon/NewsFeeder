@@ -416,3 +416,12 @@ def test_create_file_kept_when_outcome_unknown(inst, tmp_path, monkeypatch):
     path = tmp_path / "c.token"
     code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
     assert code == 1 and path.exists() and "kept" in out
+
+
+def test_tokens_create_usage_error_never_touches_the_database(inst, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("the database was touched")
+    monkeypatch.setattr(news_cli.dbconfig, "resolve", boom)
+    monkeypatch.setattr(news_cli, "AuthStore", boom)
+    code, out = cli(inst, "tokens", "create", "nottl")
+    assert code == 2 and "--ttl" in out

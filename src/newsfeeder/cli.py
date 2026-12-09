@@ -777,7 +777,8 @@ def _create_to_file(auth, name, scopes, ttl, file):
     path = _check_token_path(Path(file).expanduser())
     if os.path.lexists(path):
         raise ValueError(f"{path} already exists; remove it first or rotate the token")
-    active = lambda: any(t.name == name and t.revoked_at is None for t in auth.list())
+    # Compared by token id, so a concurrent revoke-and-recreate of the same name is not mistaken for no change.
+    active = lambda: {t.id for t in auth.list() if t.name == name and t.revoked_at is None}
     before = active()
     state = {"created": False, "delivered": False}
 
@@ -791,7 +792,7 @@ def _create_to_file(auth, name, scopes, ttl, file):
                 f.flush()
                 os.fsync(f.fileno())
         except OSError as e:
-            raise ValueError(f"cannot write {path}: {e.strerror}; no token was created") from None
+            raise ValueError(f"cannot write {path}: {e.strerror or e}; no token was created") from None
         state["delivered"] = True
 
     try:
@@ -807,6 +808,7 @@ def _create_to_file(auth, name, scopes, ttl, file):
             else:
                 raise ValueError(f"the commit outcome is unknown ({type(e).__name__}); the file was kept at {path}") from None
         raise
+    return str(path)
 
 
 def _rotate_to_file(auth, name, grace, file, out):
@@ -830,7 +832,7 @@ def _rotate_to_file(auth, name, grace, file, out):
                 f.flush()
                 os.fsync(f.fileno())
         except OSError as e:
-            raise ValueError(f"cannot write {path}: {e.strerror}; no rotation was made") from None
+            raise ValueError(f"cannot write {path}: {e.strerror or e}; no rotation was made") from None
         state["delivered"] = True
 
     try:
@@ -858,17 +860,17 @@ def _tokens(args, instance, clock, out):
                                        (args.user is not None and (args.failed or args.limit is not None))):
         out("usage error: tokens audit: --user NAME and --json go together, and not with --failed or --limit")
         return 2
+    if args.tokens_cmd == "create" and args.ttl is None:
+        out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
+        return 2
     store = dbconfig.open_store(instance, clock) if dbconfig.resolve(instance).kind == "postgres" else None
     auth = dbconfig.open_auth(instance, store, clock) if store else AuthStore(instance.auth_db, clock)
     try:
         cmd = args.tokens_cmd
         if cmd == "create":
-            if args.ttl is None:
-                out("usage error: tokens create needs --ttl (for example --ttl 30d, maximum 90d)")
-                return 2
             if args.file is not None:
-                _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
-                out(f"token {args.name} written to {_check_token_path(Path(args.file).expanduser())} (mode 600); it is not shown")
+                path = _create_to_file(auth, args.name, args.scopes, args.ttl, args.file)
+                out(f"token {args.name} written to {path} (mode 600); it is not shown")
             else:
                 _, token = auth.create(args.name, args.scopes, args.ttl)
                 out(token)
