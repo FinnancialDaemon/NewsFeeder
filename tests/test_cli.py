@@ -1,5 +1,6 @@
 """The `newsfeeder` command line, with a fake fetcher (no network)."""
 import inspect
+import sqlite3
 
 import pytest
 
@@ -181,11 +182,11 @@ def test_stored_name_is_picked_up_by_the_tagger_end_to_end(inst):
 
 
 def test_tokens_create_list_rotate_revoke_audit(inst):
-    code, text = cli(inst, "tokens", "create", "analyst")
+    code, text = cli(inst, "tokens", "create", "analyst", "--ttl", "30d")
     token = text.splitlines()[0]
     assert code == 0 and token.startswith("nf_")
     assert "analyst" in cli(inst, "tokens", "list")[1] and token not in cli(inst, "tokens", "list")[1]
-    assert cli(inst, "tokens", "create", "analyst")[0] == 1                      # active name exists
+    assert cli(inst, "tokens", "create", "analyst", "--ttl", "30d")[0] == 1                      # active name exists
     code, text = cli(inst, "tokens", "rotate", "analyst")
     assert code == 0 and text.splitlines()[0] != token
     assert cli(inst, "tokens", "revoke", "analyst")[0] == 0
@@ -194,14 +195,25 @@ def test_tokens_create_list_rotate_revoke_audit(inst):
     assert (inst.auth_db.stat().st_mode & 0o777) == 0o600
 
 
+def test_tokens_create_requires_ttl(inst):
+    for extra in ([], ["--file", str(inst.home / "secrets" / "n.token")]):
+        code, out = cli(inst, "tokens", "create", "nottl", *extra)
+        assert code != 0 and "--ttl" in out and len(out.strip().splitlines()) == 1
+    assert "nottl" not in cli(inst, "tokens", "list")[1] and not (inst.home / "secrets" / "n.token").exists()
+    for blank in ("", "  "):                                                                # blank is the same usage error
+        code, out = cli(inst, "tokens", "create", "nottl", "--ttl", blank)
+        assert code == 2 and "--ttl" in out
+    assert cli(inst, "tokens", "create", "nottl", "--ttl", "91d")[0] == 1                      # the 90 day maximum stays
+    assert cli(inst, "tokens", "create", "nottl", "--ttl", "90d")[0] == 0
+
 def test_tokens_create_file_writes_mode_600_and_prints_no_token(inst):
     path = inst.home / "secrets" / "mcp.token"
-    code, out = cli(inst, "tokens", "create", "mcp", "--file", str(path))
+    code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
     assert code == 0 and "nf_" not in out and str(path) in out
     token = path.read_text().strip()
     assert token.startswith("nf_") and len(token.split()) == 1
     assert (path.stat().st_mode & 0o777) == 0o600
-    code, out = cli(inst, "tokens", "create", "mcp2", "--file", str(path))      # never overwrites
+    code, out = cli(inst, "tokens", "create", "mcp2", "--ttl", "30d", "--file", str(path))      # never overwrites
     assert code == 1 and "already exists" in out
     assert path.read_text().strip() == token
     code, out = cli(inst, "tokens", "list")
@@ -226,3 +238,344 @@ def test_sources_examples_is_tab_separated_needs_no_database_and_matches_the_shi
 def test_sources_enable_refuses_unbounded_interval(inst, bad):
     code, text = cli(inst, "sources", "enable", "sec_edgar", "--interval", bad)
     assert code == 2 and "interval" in text
+
+
+def test_tokens_rotate_file_writes_new_secret_only_to_the_file(inst):
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    path = inst.home / "secrets" / "rot.token"
+    code, out = cli(inst, "tokens", "rotate", "mcp", "--grace", "1h", "--file", str(path))
+    assert code == 0 and out.strip() == str(path) and "nf_" not in out
+    assert path.read_text().strip().startswith("nf_") and (path.stat().st_mode & 0o777) == 0o600
+    before = path.read_text()
+    code, out = cli(inst, "tokens", "rotate", "mcp", "--file", str(path))          # never overwrites
+    assert code == 1 and "already exists" in out and path.read_text() == before
+
+
+def test_tokens_rotate_file_refuses_empty_symlink_and_long_grace_and_commits_nothing(inst):
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    target = inst.home / "target"
+    link = inst.home / "link"
+    link.symlink_to(target)
+    for bad in ("", str(link)):
+        assert cli(inst, "tokens", "rotate", "mcp", "--file", bad)[0] == 1
+    assert not target.exists()
+    path = inst.home / "g.token"
+    assert cli(inst, "tokens", "rotate", "mcp", "--grace", "2d", "--file", str(path))[0] == 1
+    assert not path.exists()
+    # a failed write (parent is a file) commits no rotation: the audit log has no rotate row
+    blocker = inst.home / "blocker"
+    blocker.write_text("x")
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", str(blocker / "t"))[0] == 1
+    assert not [l for l in cli(inst, "tokens", "audit")[1].splitlines() if " rotate " in l and " ok " in l]
+
+
+def test_tokens_audit_user_json_lists_that_users_tokens_without_secrets(inst):
+    import json
+    code, text = cli(inst, "tokens", "create", "alice.newsfeeder", "--ttl", "30d")
+    secret = text.splitlines()[0]
+    cli(inst, "tokens", "create", "bob.newsfeeder", "--ttl", "30d")
+    code, out = cli(inst, "tokens", "audit", "--user", "alice", "--json")
+    rows = json.loads(out)
+    assert code == 0 and [r["name"] for r in rows] == ["alice.newsfeeder"]
+    assert {"name", "status", "expires", "calls", "last_used"} <= set(rows[0])
+    assert secret not in out and secret.split("_")[2] not in out and "hash" not in out
+    assert json.loads(cli(inst, "tokens", "audit", "--user", "carol", "--json")[1]) == []
+    assert cli(inst, "tokens", "audit", "--user", "Bad Name", "--json")[0] == 1
+    assert cli(inst, "tokens", "audit", "--json")[0] == 2                              # --json needs --user
+    assert cli(inst, "tokens", "audit", "--user", "alice")[0] == 2                     # --user needs --json
+    assert cli(inst, "tokens", "audit", "--user", "alice", "--json", "--failed")[0] == 2
+    assert cli(inst, "tokens", "audit", "--user", "alice", "--json", "--limit", "5")[0] == 2
+
+
+def test_rotate_file_path_hardening(inst, tmp_path):
+    import os
+    base = tmp_path.resolve()
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/a/../x.token")[0] == 1
+    real = base / "real"
+    real.mkdir()
+    (base / "lnk").symlink_to(real)
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/lnk/x.token")[0] == 1      # symlinked ancestor
+    (real / "sub").mkdir()
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/lnk/sub/x.token")[0] == 1  # deeper than the parent
+    assert not (real / "x.token").exists() and not (real / "sub" / "x.token").exists()
+    old = os.umask(0o022)
+    try:
+        code, _ = cli(inst, "tokens", "rotate", "mcp", "--file", f"{base}/n1/n2/x.token")
+    finally:
+        os.umask(old)
+    assert code == 0
+    assert (base / "n1").stat().st_mode & 0o777 == 0o700 and (base / "n1" / "n2").stat().st_mode & 0o777 == 0o700
+
+
+def test_rotate_file_cleanup_rules(inst, tmp_path, monkeypatch):
+    import os
+    from newsfeeder import auth as auth_mod
+    base = tmp_path.resolve()
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    # fsync happens before the commit
+    calls = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (calls.append(fd), real_fsync(fd))[1])
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", str(base / "a.token"))[0] == 0 and calls
+    # a file made by another process is never touched: O_EXCL loses the race, the file stays
+    path = base / "race.token"
+    real_open = os.open
+    def racing(p, flags, mode=0o777, **kw):
+        if str(p) == str(path):
+            path.write_text("theirs")
+        return real_open(p, flags, mode, **kw)
+    monkeypatch.setattr(os, "open", racing)
+    assert cli(inst, "tokens", "rotate", "mcp", "--file", str(path))[0] == 1
+    assert path.read_text() == "theirs"
+    monkeypatch.setattr(os, "open", real_open)
+    # commit failure, old secret still live: the file this call created is removed
+    class Boom(Exception):
+        pass
+    def commit_fails(self, *a, **k):
+        raise Boom("commit")
+    path2 = base / "c1.token"
+    orig = auth_mod.AuthStore.rotate
+    def rotate_then_fail_before_db(self, sel, grace=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise Boom("commit")          # raised after a successful write, as a failing commit would
+        return orig(self, sel, grace, deliver=d)
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", rotate_then_fail_before_db)
+    try:
+        cli(inst, "tokens", "rotate", "mcp", "--file", str(path2))
+    except Boom:
+        pass
+    assert not path2.exists()
+
+
+def test_rotate_file_kept_when_commit_outcome_is_unknown(inst, tmp_path, monkeypatch):
+    """Same handling as create: an Exception after the commit is a clean exit 1 naming the kept file, no traceback."""
+    from newsfeeder import auth as auth_mod
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    orig = auth_mod.AuthStore.rotate
+
+    def commits_then_raises(self, sel, grace=None, deliver=None):
+        orig(self, sel, grace, deliver=deliver)
+        raise RuntimeError("late failure")
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", commits_then_raises)
+    path = tmp_path.resolve() / "k.token"
+    code, text = cli(inst, "tokens", "rotate", "mcp", "--file", str(path))
+    assert code == 1 and path.exists()
+    assert "the commit outcome is unknown (RuntimeError)" in text and str(path) in text
+
+
+def test_rotate_file_keyboard_interrupt_after_commit_propagates(inst, tmp_path, monkeypatch, capsys):
+    from newsfeeder import auth as auth_mod
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    orig = auth_mod.AuthStore.rotate
+
+    def commits_then_interrupts(self, sel, grace=None, deliver=None):
+        orig(self, sel, grace, deliver=deliver)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", commits_then_interrupts)
+    path = tmp_path.resolve() / "k.token"
+    args = news_cli.build_parser().parse_args(["tokens", "rotate", "mcp", "--file", str(path)])
+    with pytest.raises(KeyboardInterrupt):
+        news_cli.run(args, inst, out=lambda l: None)
+    assert path.exists() and "commit outcome unknown" in capsys.readouterr().err
+
+
+def test_rotate_file_removed_when_rotation_did_not_commit(inst, tmp_path, monkeypatch):
+    from newsfeeder import auth as auth_mod
+    cli(inst, "tokens", "create", "mcp", "--ttl", "30d")
+    orig = auth_mod.AuthStore.rotate
+
+    def fails_after_write(self, sel, grace=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise RuntimeError("commit")
+        return orig(self, sel, grace, deliver=d)
+    monkeypatch.setattr(auth_mod.AuthStore, "rotate", fails_after_write)
+    p1 = tmp_path.resolve() / "a.token"
+    with pytest.raises(RuntimeError):
+        cli(inst, "tokens", "rotate", "mcp", "--file", str(p1))
+    assert not p1.exists()
+
+
+def test_create_file_commit_failure_leaving_transaction_open_removes_file(inst, tmp_path, monkeypatch):
+    """A COMMIT that raises can leave the transaction open; its uncommitted row is readable on the same connection.
+    The outcome must be read after a rollback: the token did not commit, so the dead secret file is removed."""
+    import sqlite3
+    from newsfeeder import auth as auth_mod
+
+    class NoCommit:
+        def __init__(self, db):
+            self._db = db
+        def __getattr__(self, n):
+            return getattr(self._db, n)
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            if exc[0] is None:
+                raise sqlite3.OperationalError("database is locked")     # COMMIT failed: no rollback, transaction stays open
+            self._db.rollback()
+            return False
+    orig = auth_mod.AuthStore.create
+
+    def create(self, *a, **kw):
+        self._db = NoCommit(self._db)
+        return orig(self, *a, **kw)
+    monkeypatch.setattr(auth_mod.AuthStore, "create", create)
+    path = tmp_path.resolve() / "k.token"
+    with pytest.raises(sqlite3.OperationalError):
+        cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
+    assert not path.exists()
+
+
+def _other_store(inst):
+    from newsfeeder.auth import AuthStore
+    return AuthStore(inst.auth_db, FakeClock())
+
+
+def test_create_file_decided_by_token_id_not_by_name_set(inst, tmp_path, monkeypatch):
+    """Another process creating the same name must not be mistaken for our outcome, in either direction."""
+    from newsfeeder import auth as auth_mod
+    orig = auth_mod.AuthStore.create
+
+    # (1) our creation did not commit, someone else created the same name meanwhile: our file is dead and is removed
+    def fails_then_other_creates(self, name, scopes, ttl=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise RuntimeError("write failed")
+        try:
+            return orig(self, name, scopes, ttl=ttl, deliver=d)
+        finally:
+            other = _other_store(inst)
+            orig(other, name, scopes, ttl=ttl)
+            other.close()
+    monkeypatch.setattr(auth_mod.AuthStore, "create", fails_then_other_creates)
+    p1 = tmp_path.resolve() / "one.token"
+    with pytest.raises(RuntimeError):
+        cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(p1))
+    assert not p1.exists()
+
+    # (2) our creation committed, then it was revoked and the name recreated: ours is still in the database, file kept
+    def commits_then_revoke_recreate(self, name, scopes, ttl=None, deliver=None):
+        tid, tok = orig(self, name, scopes, ttl=ttl, deliver=deliver)
+        other = _other_store(inst)
+        other.revoke(tid)
+        orig(other, name + "2", scopes, ttl=ttl)
+        other.close()
+        raise RuntimeError("late failure")
+    monkeypatch.setattr(auth_mod.AuthStore, "create", commits_then_revoke_recreate)
+    p2 = tmp_path.resolve() / "two.token"
+    assert cli(inst, "tokens", "create", "svc", "--ttl", "30d", "--file", str(p2))[0] == 1
+    assert p2.exists()
+
+
+def test_create_file_nothing_delivered_does_not_query_tokens(inst, tmp_path, monkeypatch):
+    import os
+    from newsfeeder import auth as auth_mod
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(5, "I/O error")))
+    def no_list(self, *a, **k):
+        raise AssertionError("list() must not be called when nothing was delivered")
+    monkeypatch.setattr(auth_mod.AuthStore, "list", no_list)
+    path = tmp_path.resolve() / "k.token"
+    code, _ = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
+    assert code == 1 and not path.exists()
+
+
+def test_create_file_keyboard_interrupt_after_commit_propagates(inst, tmp_path, monkeypatch, capsys):
+    """Ctrl-C after the commit is not turned into a ValueError: it propagates and the kept file is announced."""
+    from newsfeeder import auth as auth_mod
+    orig = auth_mod.AuthStore.create
+
+    def commits_then_interrupts(self, *a, **kw):
+        orig(self, *a, **kw)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(auth_mod.AuthStore, "create", commits_then_interrupts)
+    path = tmp_path.resolve() / "k.token"
+    args = news_cli.build_parser().parse_args(["tokens", "create", "mcp", "--ttl", "30d", "--file", str(path)])
+    with pytest.raises(KeyboardInterrupt):
+        news_cli.run(args, inst, out=lambda l: None)
+    assert path.exists() and "commit outcome unknown" in capsys.readouterr().err
+
+
+def test_create_file_interrupt_during_commit_probe_propagates_and_keeps_file(inst, tmp_path, monkeypatch, capsys):
+    """A COMMIT failed; Ctrl-C arrives during the outcome probe: that interrupt (not the earlier error) propagates, the file
+    is kept and the stderr note is printed."""
+    from newsfeeder import auth as auth_mod
+    orig = auth_mod.AuthStore.create
+
+    def fails_after_write(self, name, scopes, ttl=None, deliver=None):
+        def d(tok):
+            deliver(tok)
+            raise RuntimeError("commit failed")
+        return orig(self, name, scopes, ttl=ttl, deliver=d)
+
+    def interrupted(self):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(auth_mod.AuthStore, "create", fails_after_write)
+    monkeypatch.setattr(auth_mod.AuthStore, "end_failed_transaction", interrupted)
+    path = tmp_path.resolve() / "k.token"
+    args = news_cli.build_parser().parse_args(["tokens", "create", "mcp", "--ttl", "30d", "--file", str(path)])
+    with pytest.raises(KeyboardInterrupt):
+        news_cli.run(args, inst, out=lambda l: None)
+    assert path.exists() and "commit outcome unknown" in capsys.readouterr().err
+
+
+def test_create_file_path_hardening(inst, tmp_path):
+    import os
+    base = tmp_path.resolve()
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/a/../x.token")[0] == 1
+    real = base / "real"
+    real.mkdir()
+    (base / "lnk").symlink_to(real)
+    (real / "sub").mkdir()
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/lnk/x.token")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/lnk/sub/x.token")[0] == 1
+    assert cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", "")[0] == 1
+    assert not (real / "x.token").exists() and not (real / "sub" / "x.token").exists()
+    assert "t1" not in cli(inst, "tokens", "list")[1]                       # refused before any token was made
+    old = os.umask(0o022)
+    try:
+        code, _ = cli(inst, "tokens", "create", "t1", "--ttl", "30d", "--file", f"{base}/n1/n2/x.token")
+    finally:
+        os.umask(old)
+    assert code == 0
+    assert (base / "n1").stat().st_mode & 0o777 == 0o700 and (base / "n1" / "n2").stat().st_mode & 0o777 == 0o700
+    assert (base / "n1" / "n2" / "x.token").stat().st_mode & 0o777 == 0o600
+
+
+def test_create_file_write_failure_in_read_only_dir_leaves_no_token(inst, tmp_path):
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(ro / "x.token"))
+        assert code == 1 and "cannot write" in out and "nf_" not in out
+        assert not (ro / "x.token").exists()
+        assert "mcp" not in cli(inst, "tokens", "list")[1]
+        rows = sqlite3.connect(inst.auth_db).execute("SELECT COUNT(*) FROM tokens").fetchone()[0]
+        assert rows == 0
+        assert cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(tmp_path / "ok.token"))[0] == 0   # the name is free again
+    finally:
+        ro.chmod(0o700)
+
+
+def test_create_file_kept_when_outcome_unknown(inst, tmp_path, monkeypatch):
+    from newsfeeder.auth import AuthStore
+    real = AuthStore.create
+
+    def fake(self, name, scopes=("read:untrusted",), *, ttl, deliver=None):
+        real(self, name, scopes, ttl=ttl, deliver=deliver)
+        raise RuntimeError("connection lost")
+    monkeypatch.setattr(AuthStore, "create", fake)
+    path = tmp_path / "c.token"
+    code, out = cli(inst, "tokens", "create", "mcp", "--ttl", "30d", "--file", str(path))
+    assert code == 1 and path.exists() and "kept" in out
+
+
+def test_tokens_create_usage_error_never_touches_the_database(inst, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("the database was touched")
+    monkeypatch.setattr(news_cli.dbconfig, "resolve", boom)
+    monkeypatch.setattr(news_cli, "AuthStore", boom)
+    code, out = cli(inst, "tokens", "create", "nottl")
+    assert code == 2 and "--ttl" in out

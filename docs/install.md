@@ -79,7 +79,7 @@ Validation happens before the first change: e-mail shape (not the placeholder), 
 | `--allow-domain` | `domains allow` (lower-cased) |
 | `--enable-source N:S` | `sources enable N --interval S` (adopts an example) |
 | `--watch S[:Name]` | `watch add S [Name]` |
-| `--token-file PATH` / `--create-token` | `tokens create NAME --file PATH` (name `--token-name`, default `mcp`; `--create-token` uses `<home>/secrets/<name>.token`). Mode 600, never printed. An existing file is left alone with a message. |
+| `--token-file PATH` / `--create-token` | `tokens create NAME --ttl 30d --file PATH` (name `--token-name`, default `mcp`; `--create-token` uses `<home>/secrets/<name>.token`). Mode 600, never printed. An existing file is left alone with a message. |
 | `--start` | `start`, which waits for `/v1/health` (an already running daemon is fine). A daemon with enabled sources crawls on its schedule, which uses the network. |
 | `--crawl-once` | `crawl once`: the only explicit fetch; never done unless asked |
 | `--register-mcp` | print `claude mcp add newsfeeder -- <abs path>/.venv/bin/newsfeeder [--home ... --instance ...] mcp [--token-file ...]` |

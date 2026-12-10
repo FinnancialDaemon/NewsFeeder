@@ -692,7 +692,7 @@ def test_cli_schedule_set_needs_all_three_flags(inst):
 def api(tmp_path, store):
     auth = tmp_path / "auth.db"
     a = AuthStore(auth, store.clock)
-    tokens = {"research": a.create("research", ["read", "read:untrusted"])[1], "desk": a.create("desk", ["read"])[1]}
+    tokens = {"research": a.create("research", ["read", "read:untrusted"], ttl="30d")[1], "desk": a.create("desk", ["read"], ttl="30d")[1]}
     a.close()
     app = NewsApp(NewsContext(store, auth, store.clock))
 
@@ -798,7 +798,7 @@ def test_mcp_get_counts_is_one_get_route():
 def test_mcp_end_to_end_over_real_http(tmp_path, store):
     auth = tmp_path / "auth.db"
     a = AuthStore(auth, store.clock)
-    tok = a.create("mcp", ["read:untrusted"])[1]
+    tok = a.create("mcp", ["read:untrusted"], ttl="30d")[1]
     a.close()
     add(store, "XLE", "2026-11-19", 5)
     server = news_api.make_server(NewsContext(store, auth, store.clock))

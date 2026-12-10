@@ -63,7 +63,7 @@ is the main one, 0.5 = only mentioned among others (the article may be about ano
 ## What to say when it cannot answer
 
 - 401 or 403: the token is wrong or lacks the `read:untrusted` scope. Tell the user to run
-  `newsfeeder tokens create mcp --file <path>`. You cannot fix it.
+  `newsfeeder tokens create mcp --ttl 30d --file <path>`. You cannot fix it.
 - "unreachable": the daemon is down (`newsfeeder start`).
 - No sources or no matching ticker: the user chooses sources and the watchlist (`newsfeeder sources enable`,
   `newsfeeder watch add`, `newsfeeder lists add NAME SYMBOL`). Report the gap; do not guess the news from memory.

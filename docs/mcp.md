@@ -11,7 +11,7 @@ Tests: `tests/test_mcp_server.py` (mocked HTTP, the real API on loopback, and a 
 
     .venv/bin/pip install -e '.[mcp]'                       # adds the pinned `mcp` package (core works without it)
     newsfeeder start                                         # the daemon the tools talk to
-    newsfeeder tokens create mcp --file ~/.newsfeeder/secrets/mcp.token     # mode 600, not printed; max 90 days
+    newsfeeder tokens create mcp --ttl 30d --file ~/.newsfeeder/secrets/mcp.token     # mode 600, not printed; max 90 days
 
 The server reads the token once from the file (`--token-file`, default `<home>/secrets/mcp.token`), sends it only in
 the `Authorization` header, and never returns it or puts it in an error. It talks to `http://127.0.0.1:<instance port>`

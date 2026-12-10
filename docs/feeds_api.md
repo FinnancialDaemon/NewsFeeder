@@ -28,10 +28,10 @@ A caller should not use a proxy for loopback.
 ## 2. Authentication and scopes
 
 Send `Authorization: Bearer <token>`. Tokens belong to newsfeeder (`newsfeeder-auth.db`, mode 600), not to the trading
-system: they are made by the person at the machine with `newsfeeder tokens create NAME [--scopes read:untrusted] [--ttl 30d]`
+system: they are made by the person at the machine with `newsfeeder tokens create NAME --ttl 30d [--scopes read:untrusted]`
 (shown once; store it yourself, for example in a file with mode 600), and managed with `tokens list|revoke|rotate|audit`.
 Shape `nf_<id>_<secret>`; only a SHA-256 of the secret is stored. Scopes: `read:untrusted` (raw title and body) and
-`read` (reserved: holds no route today). Maximum lifetime 90 days (default 30). There is no network route that makes
+`read` (reserved: holds no route today). Maximum lifetime 90 days (no default; the caller must pass a ttl). There is no network route that makes
 a token, and no admin passphrase.
 
 | Route | Scope required |
