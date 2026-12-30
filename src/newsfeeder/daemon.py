@@ -21,6 +21,7 @@ from newsfeeder.fetch import resolve_contact
 from newsfeeder.sink import Drainer
 from newsfeeder import dbconfig, lookup
 from newsfeeder.counts import CountsJob
+from newsfeeder.eodhd_schedule import EodhdNewsJob
 
 SEC_HOST, SEC_MIN_INTERVAL = news_sources.SEC_HOST, news_sources.SEC_MIN_INTERVAL
 TICK_POLL_S = 1.0
@@ -80,14 +81,13 @@ class _SettingsFetcher:
         return self.cfg.fetcher().fetch(req, validators)
 
 
-def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None, counts_job=None):
+def _crawl_thread(cfg, store, clock, stop, poll_s, out, lost=None, counts_job=None, eodhd_news_job=None):
     crawler = Crawler(store, _SettingsFetcher(cfg), clock, cfg.sources, cfg.watchlist, market=lambda: market_clock.load(store))
-    _crawl_loop(crawler, counts_job, store, stop, poll_s, out, lost)
+    _crawl_loop(crawler, counts_job, store, stop, poll_s, out, lost, eodhd_news_job)
 
 
-def _crawl_loop(crawler, counts_job, store, stop, poll_s, out, lost=None):
-    """Crawl tick, then the daily counts job (when a schedule is set and due). Each is isolated: a failing counts job never
-    stops the news crawl, and a bad crawl tick never stops the daemon."""
+def _crawl_loop(crawler, counts_job, store, stop, poll_s, out, lost=None, eodhd_news_job=None):
+    """Crawl tick, then the daily counts job and scheduled EODHD news refresh (when configured and due). Each is isolated."""
     while not stop.is_set():
         try:
             store.check_writer_lock()        # Postgres: the single-writer lock must still be held, else stop
@@ -106,6 +106,11 @@ def _crawl_loop(crawler, counts_job, store, stop, poll_s, out, lost=None):
                 counts_job.tick()
             except Exception as e:      # the job isolates itself; this is the last line of defence
                 out(f"counts job failed: {type(e).__name__}")
+        if eodhd_news_job is not None:
+            try:
+                eodhd_news_job.tick()
+            except Exception as e:      # same isolation guarantee
+                out(f"eodhd refresh failed: {type(e).__name__}")
         stop.wait(poll_s)
 
 
@@ -138,7 +143,8 @@ def run(instance, out=None, *, port=None, fetcher=None, sink_opener=None, stop=N
     cfg = StoreSettings(store, finnhub_key_reader(instance), fetcher)
     lost = threading.Event()
     counts_job = CountsJob(store, clock, cfg.fetcher, lambda: lookup.read_token(instance), out)
-    crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out, lost, counts_job), name="crawler", daemon=True)
+    eodhd_news_job = EodhdNewsJob(store, clock, cfg.fetcher, lambda: lookup.read_token(instance), out)
+    crawler = threading.Thread(target=_crawl_thread, args=(cfg, store, clock, stop, poll_s, out, lost, counts_job, eodhd_news_job), name="crawler", daemon=True)
     drain = threading.Thread(target=Drainer(store, opener=sink_opener).run, args=(stop, out), name="sink-drain", daemon=True)
     serving = threading.Thread(target=server.serve_forever, name="newsfeeder-api", daemon=True)
     bound = server.server_address[1]

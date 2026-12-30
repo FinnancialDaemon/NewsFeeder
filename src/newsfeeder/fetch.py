@@ -12,7 +12,8 @@ from email.utils import parsedate_to_datetime
 
 from newsfeeder.errors import FeedError
 
-SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
+# A stock/ETF symbol, or a Cboe INDEX symbol: "_" + 1-6 uppercase letters (`_VIX`; matches DataFeeder).
+SYMBOL_RE = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|_[A-Z]{1,6})\Z")
 EDGAR = "https://www.sec.gov/cgi-bin/browse-edgar"
 # SEC answers 403 to agents without a contact. The contact is the user's own address, stored in news.db
 # (`newsfeeder contact set EMAIL`); the env var NEWSFEEDER_CONTACT only overrides it; the placeholder is only the

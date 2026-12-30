@@ -55,7 +55,7 @@ COUNTS_MAX_SYMBOLS, COUNTS_MAX_DAYS = 100, 400
 COUNTS_NOTE = "vendor mention counts, not relevance; vendor_norm is a vendor model score, not a fact"
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 SOURCE_FIELDS = ("source", "items", "last_ok", "last_at", "ok", "detail")
-SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
+SYMBOL_RE = re.compile(r"^(?:[A-Z0-9][A-Z0-9.\-]{0,11}|_[A-Z]{1,6})\Z")
 SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.:\-]{0,39}$")
 NEWS_PARAMS = {"since", "until", "window", "ticker", "source", "limit", "before", "list", "market_wide",
                "fetched_since", "fetched_until", "after_id"}

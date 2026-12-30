@@ -11,7 +11,7 @@ import re
 
 SHORT_SYMBOL_MAX = 2          # symbols this short never match bare, only with context
 MIN_NAME_LEN = 3
-_VALID = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+_VALID = re.compile(r"^(?:[A-Z][A-Z0-9.\-]{0,9}|_[A-Z]{1,6})\Z")
 
 
 def _context(sym: str) -> re.Pattern:

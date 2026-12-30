@@ -38,7 +38,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from newsfeeder import config, counts as counts_mod, daemon, lookup as lookup_mod, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
+from newsfeeder import config, counts as counts_mod, daemon, eodhd_schedule, lookup as lookup_mod, market as market_clock, sink as event_sink, dbcmd, dbconfig, lists, settings, sources as news_sources
 from newsfeeder.auth import AuthStore, _parse_token, _sha, parse_ttl
 from newsfeeder.clock import SystemClock
 from newsfeeder.errors import ConfigError, FeedError, NewsFeederError, check_interval
@@ -96,6 +96,8 @@ def run(args, instance, *, out=print, clock=None, fetcher=None):
                 return _lookup(args, instance, store, fetcher, out)
             if cmd == "counts":
                 return _counts(args, instance, store, clock, fetcher, out)
+            if cmd == "eodhd-refresh":
+                return _eodhd_refresh(args, instance, store, clock, fetcher, out)
             if cmd == "news":
                 return _news(args, store, out)
             return _status(instance, store, clock, out)
@@ -510,6 +512,54 @@ def _counts(args, instance, store, clock, fetcher, out):
     if r.outage_rows:
         out(f"{r.outage_rows} row(s) flagged suspect_outage (every ticker had 0 that day)")
     out(f"note: {counts_mod.NOTE}")
+    return 0
+
+
+def _eodhd_refresh(args, instance, store, clock, fetcher, out):
+    sub = args.refresh_cmd
+    if sub == "set":
+        sched = eodhd_schedule.make_schedule(
+            enabled=True,
+            list_name=args.list_name,
+            limit=args.limit,
+            business_interval_s=args.business_interval,
+            off_interval_s=args.off_interval,
+        )
+        eodhd_schedule.set_schedule(store, sched, actor=ACTOR)
+        out(
+            f"eodhd-refresh enabled: list={sched['list']} limit={sched['limit']} "
+            f"business={sched['business_interval_s']}s offhours={sched['off_interval_s']}s"
+        )
+        return 0
+    if sub == "disable":
+        changed = eodhd_schedule.disable_schedule(store, actor=ACTOR)
+        out("eodhd-refresh disabled" if changed else "eodhd-refresh already disabled or not configured")
+        return 0
+    if sub == "run":
+        sched = eodhd_schedule.get_schedule(store) or eodhd_schedule.make_schedule()
+        if fetcher is None:
+            fetcher = news_sources.build_fetcher(settings.stored_domains(store), resolve_contact(store.get_setting(settings.CONTACT_KEY, ""))[0])
+        fetcher.check_domain(news_sources.EodhdNewsAdapter.BASE)
+        token = lookup_mod.read_token(instance)
+        rep = eodhd_schedule.refresh(store, fetcher, list_name=sched["list"], limit=sched["limit"], token=token, clock=clock)
+        eodhd_schedule.mark_ran(store, clock.now())
+        out(
+            f"eodhd-refresh ({rep.list_name}): {rep.new} new, {rep.duplicate} duplicate, "
+            f"{rep.requests} request(s), {rep.symbols} symbol(s), skipped={len(rep.skipped)}, errors={len(rep.errors)}"
+        )
+        return 0 if not rep.errors else 1
+    sched = eodhd_schedule.get_schedule(store)
+    if sched is None:
+        out("eodhd-refresh: not configured (disabled)")
+        return 0
+    ms = market_clock.load(store)
+    ph, iv = eodhd_schedule.interval_for(clock.now(), sched, ms)
+    last = store.get_setting(eodhd_schedule.LAST_RUN_KEY) or "-"
+    out(
+        f"eodhd-refresh: {'enabled' if sched['enabled'] else 'disabled'}  list={sched['list']}  "
+        f"limit={sched['limit']}  business={sched['business_interval_s']}s  offhours={sched['off_interval_s']}s"
+    )
+    out(f"market phase now: {ph} (active interval {iv}s); last run: {last}")
     return 0
 
 
@@ -1011,6 +1061,16 @@ def build_parser():
     cse.add_argument("--weekdays", required=True, help="mon-fri or mon,wed,fri")
     css.add_parser("show")
     css.add_parser("clear")
+    er = fs.add_parser("eodhd-refresh", help="scheduled EODHD ticker news refresh (1h business hours, 6h weekends/holidays)")
+    ers = er.add_subparsers(dest="refresh_cmd", required=True)
+    ere = ers.add_parser("set", help="enable and configure the recurring EODHD ticker news refresh")
+    ere.add_argument("--list", dest="list_name", default=eodhd_schedule.DEFAULT_LIST, help="ticker list name (default: universe)")
+    ere.add_argument("--limit", type=int, default=eodhd_schedule.DEFAULT_LIMIT, help=f"articles per ticker (1-{lookup_mod.MAX_LIMIT})")
+    ere.add_argument("--business-interval", type=int, default=eodhd_schedule.DEFAULT_BUSINESS_INTERVAL_S, help="seconds during market standard window (default: 3600)")
+    ere.add_argument("--off-interval", type=int, default=eodhd_schedule.DEFAULT_OFF_INTERVAL_S, help="seconds off-hours / weekends / holidays (default: 21600)")
+    ers.add_parser("show", help="show current schedule, market phase, and last run")
+    ers.add_parser("disable", help="disable recurring EODHD ticker news refresh")
+    ers.add_parser("run", help="run one refresh pass now")
     n = fs.add_parser("news", help="latest stored news, newest first")
     n.add_argument("symbol", nargs="?")
     n.add_argument("--window", help=f"one of {', '.join(WINDOWS)}")
